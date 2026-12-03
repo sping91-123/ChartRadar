@@ -4,7 +4,11 @@ $ErrorActionPreference = "Stop"
 $repoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 $androidDir = Join-Path $repoRoot "android"
 $aabPath = Join-Path $androidDir "app\build\outputs\bundle\release\app-release.aab"
-$keystorePropertiesPath = Join-Path $androidDir "keystore.properties"
+$keystorePropertiesPath = if ($env:CHARTRADAR_ANDROID_SIGNING_PROPERTIES) {
+  $env:CHARTRADAR_ANDROID_SIGNING_PROPERTIES
+} else {
+  Join-Path $androidDir "keystore.properties"
+}
 
 if (-not (Test-Path $androidDir)) {
   throw "android folder was not found. Run npm.cmd run app:sync first."

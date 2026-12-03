@@ -425,10 +425,12 @@ function ProUnlocksSection({ marketScope }: { marketScope: BillingPageScope }) {
   );
 }
 
-const eventBenefits = "코인·주식 합산 관심 종목 10개 · 종목별 사건 최대 50건 · 지원 사건 유형별 푸시와 후속 추적";
+const eventBenefits = (push: boolean) => "코인·주식 합산 관심 종목 10개 · 종목별 사건 최대 50건 · " +
+  (push ? "지원 사건 유형별 푸시와 후속 추적" : "후속 발표와 정정 추적");
 
 function PlanCard({
   eventPricing,
+  eventPushAvailable,
   plan,
   isBusy,
   isCurrent,
@@ -445,6 +447,7 @@ function PlanCard({
   onAuthStart
 }: {
   eventPricing: boolean;
+  eventPushAvailable: boolean;
   plan: BillingPlan;
   isBusy: boolean;
   isCurrent: boolean;
@@ -484,7 +487,7 @@ function PlanCard({
         </div>
       </div>
 
-      {eventPricing && plan.marketScope !== "trial" && <p className="mt-3 text-sm leading-6 text-ui-text">{eventBenefits}</p>}
+      {eventPricing && plan.marketScope !== "trial" && <p className="mt-3 text-sm leading-6 text-ui-text">{eventBenefits(eventPushAvailable)}</p>}
       {eventPricing && <p className="mt-2 text-xs text-ui-muted">스토어에는 기존 상품명 Global Pro 월간으로 표시됩니다. 기존 유료 구독에도 사건 Pro가 포함됩니다.</p>}
       <p className="mt-4 break-keep text-[1.35rem] font-semibold leading-tight tracking-tight text-ui-text min-[360px]:text-2xl">{offer?.priceLabel ?? (nativePurchaseAvailable && authenticated && getNativePurchasePlatform() === "android" ? "Google Play에서 가격 확인" : plan.priceLabel)}</p>
       {plan.id === "crypto_monthly" ? (
@@ -576,6 +579,8 @@ function PlanCard({
 
 export function ProPricingPanel({
   eventPricing = false,
+  eventPushAvailable = true,
+  exchangeNoticesAvailable = true,
   marketScope = "all",
   attributionSource = "direct",
   attributionPlacement = "direct_paywall",
@@ -592,6 +597,8 @@ export function ProPricingPanel({
   incomingFunnelSessionId?: string | null;
   returnTo?: string | null;
   eventPricing?: boolean;
+  eventPushAvailable?: boolean;
+  exchangeNoticesAvailable?: boolean;
 } = {}) {
   const { session, user, profile, entitlementState, isLoading } = useSupabaseAuth();
   const [checkoutState, setCheckoutState] = useState<CheckoutState>({ status: "idle" });
@@ -618,7 +625,8 @@ export function ProPricingPanel({
   const copy = eventPricing ? {
     eyebrow: "ChartRadar Pro",
     title: "관심 종목의 사건과 알림",
-    body: "무료로 관심 종목 2개를 저장하고 종목별 최근 사건 3건을 확인하세요. 선택한 1개 종목의 중요한 공식 발표와 정정 알림을 받을 수 있습니다."
+    body: "무료로 관심 종목 2개를 저장하고 종목별 최근 사건 3건을 확인하세요." +
+      (eventPushAvailable ? " 선택한 1개 종목의 중요한 공식 발표와 정정 알림을 받을 수 있습니다." : "")
   } : scopeCopy(marketScope, attributionPlacement);
   const eventSource = attributionSource;
   const nativePurchaseAvailable = isNativePurchaseAvailable();
@@ -1079,7 +1087,7 @@ export function ProPricingPanel({
       </AppSurface>
 
       {eventPricing ? <div className="text-sm leading-6 text-ui-muted">
-        <p>상장·거래지원 종료와 공시 등 종목마다 지원하는 소식이 다릅니다. 푸시는 지원 기기에서 알림을 켜면 받을 수 있습니다.</p>
+        <p>{exchangeNoticesAvailable ? "상장·거래지원 종료와 공시 등 종목마다 지원하는 소식이 다릅니다." : "종목별 지원 소식은 사건 피드에서 확인할 수 있습니다."} {eventPushAvailable ? "푸시는 지원 기기에서 알림을 켜면 받을 수 있습니다." : "기기 푸시는 준비 중입니다."}</p>
         <Link className="underline" href="/?view=coverage">정보원과 데이터 지원 범위</Link>
       </div> : marketScope === "crypto" ? <CoinProValueComparison /> : null}
 
@@ -1090,6 +1098,7 @@ export function ProPricingPanel({
             <PlanCard
               key={plan.id}
               eventPricing={eventPricing}
+              eventPushAvailable={eventPushAvailable}
               plan={plan}
               isBusy={checkoutState.status === "loading" && checkoutState.planId === plan.id}
               isCurrent={currentPlanId === plan.id}
@@ -1168,7 +1177,7 @@ export function ProPricingPanel({
           />
           <div className="mt-4">
             <DataRow label="현재 플랜" value={currentPlanLabel} detail={session ? "구독 권한은 계정 기준으로 적용됩니다." : "결제 전 Google 로그인이 필요합니다."} />
-            {eventPricing ? <DataRow label="사건 Pro" value={<AccessValue open={hasCryptoAccess || hasGlobalAccess} />} detail={eventBenefits} /> : <><DataRow label="코인 Pro" value={<AccessValue open={hasCryptoAccess} />} detail="Binance USDT-M BTC·ETH 조건 감시, 알림, 복기." />{marketScope !== "crypto" && <DataRow label="글로벌 Pro" value={<AccessValue open={hasGlobalAccess} />} detail="미국장 30초 체크, 지수선물, 매크로 압력." />}</>}
+            {eventPricing ? <DataRow label="사건 Pro" value={<AccessValue open={hasCryptoAccess || hasGlobalAccess} />} detail={eventBenefits(eventPushAvailable)} /> : <><DataRow label="코인 Pro" value={<AccessValue open={hasCryptoAccess} />} detail="Binance USDT-M BTC·ETH 조건 감시, 알림, 복기." />{marketScope !== "crypto" && <DataRow label="글로벌 Pro" value={<AccessValue open={hasGlobalAccess} />} detail="미국장 30초 체크, 지수선물, 매크로 압력." />}</>}
           </div>
           {freePlan ? (
             <ActionButton href={eventPricing ? "/" : "/crypto/home"} tone="secondary" className="mt-4 w-full">

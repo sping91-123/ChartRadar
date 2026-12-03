@@ -3,7 +3,8 @@ import { AppFooter } from "@/components/AppFooter";
 import { Header } from "@/components/Header";
 import { EventWorkspaceHeader } from "@/components/news/EventWorkspaceFrame";
 import { ProPricingPanel } from "@/components/ProPricingPanel";
-import { eventRadarEnabled } from "@/lib/eventRadar";
+import { eventRadarEnabled, eventRadarSourceIds } from "@/lib/eventRadar";
+import { isFirebaseMessagingConfigured } from "@/lib/server/firebaseMessaging";
 import Link from "next/link";
 import { RadarTopNav } from "@/components/RadarTopNav";
 import { safeReturnTo } from "@/lib/authRedirect";
@@ -42,6 +43,13 @@ export default async function ProPage({ searchParams }: { searchParams: Promise<
   const rawReturn = Array.isArray(rawReturnTo) ? rawReturnTo[0] : rawReturnTo;
   const routeKey = rawRoute ? normalizeCoinProRouteKey(rawRoute) : routeKeyFromReturnTo(rawReturn);
   const eventPricing = eventRadarEnabled();
+  const eventSources = eventPricing ? eventRadarSourceIds() : [];
+  const eventPushSources = new Set((process.env.EVENT_RADAR_PUSH_SOURCES ?? "").split(",").map(source => source.trim()));
+  const eventPushAvailable = eventPricing && (process.env.EVENT_RADAR_MODE === "local" || (
+    process.env.EVENT_RADAR_PUSH === "enabled" && Boolean(process.env.CRON_SECRET) &&
+    isFirebaseMessagingConfigured() && eventSources.some(source => eventPushSources.has(source))
+  ));
+  const exchangeNoticesAvailable = eventSources.some(source => ["upbit_notices", "bithumb_notices", "binance_notices"].includes(source));
   const fallbackReturnTo = eventPricing ? "/" : marketScope === "stocks"
     ? "/global"
     : marketScope === "crypto"
@@ -65,6 +73,8 @@ export default async function ProPage({ searchParams }: { searchParams: Promise<
         {eventPricing ? <Link className="w-fit text-sm underline" href={radarReturn ?? "/"}>{radarBackLabel}</Link> : <RadarTopNav market={navMarket} newsImpactEnabled={isNewsImpactUiEnabled(newsImpactMode())} />}
         <ProPricingPanel
           eventPricing={eventPricing}
+          eventPushAvailable={eventPushAvailable}
+          exchangeNoticesAvailable={exchangeNoticesAvailable}
           marketScope={marketScope}
           attributionSource={attributionSource}
           attributionPlacement={attributionPlacement}

@@ -1,6 +1,6 @@
 apply plugin: 'com.android.application'
 
-def keystorePropertiesFile = rootProject.file('keystore.properties')
+def keystorePropertiesFile = rootProject.file(System.getenv('CHARTRADAR_ANDROID_SIGNING_PROPERTIES') ?: 'keystore.properties')
 def keystoreProperties = new Properties()
 def hasReleaseKeystore = keystorePropertiesFile.exists()
 
@@ -15,8 +15,8 @@ android {
         applicationId "com.staronlabs.chartradar"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 13
-        versionName "1.0.9"
+        versionCode 15
+        versionName "1.0.10"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -27,7 +27,8 @@ android {
     signingConfigs {
         release {
             if (hasReleaseKeystore) {
-                storeFile rootProject.file(keystoreProperties['storeFile'])
+                def uploadKey = new File(keystoreProperties['storeFile'])
+                storeFile uploadKey.isAbsolute() ? uploadKey : new File(keystorePropertiesFile.parentFile, uploadKey.path)
                 storePassword keystoreProperties['storePassword']
                 keyAlias keystoreProperties['keyAlias']
                 keyPassword keystoreProperties['keyPassword']
