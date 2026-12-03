@@ -39,16 +39,27 @@ import {
 } from "@/lib/marketAnalysis";
 import { appendJournalEntry } from "@/lib/journal";
 import type { MarketBriefingInput } from "@/lib/ai/types";
-import { normalizePineDirection, parsePineSnapshot, pineDirectionForTimeframe, type PineSnapshot } from "@/lib/pineParity";
+import {
+  calculatePineParityScore,
+  normalizePineDirection,
+  parsePineSnapshot,
+  pineChartBasisComparable,
+  pineDirectionBasisComparable,
+  pineDirectionComparisonForTimeframe,
+  pineEmaComparison,
+  pineOteComparison,
+  type PineSnapshot
+} from "@/lib/pineParity";
 import { createRemoteJournalEntry } from "@/lib/remoteJournal";
 import { evaluateRadarDecision } from "@/lib/radarDecisionEngine";
 import { getActiveSupabaseSession } from "@/lib/supabase";
 import { withSupabaseAuth } from "@/lib/authFetch";
 import { BeginnerActionGuide } from "@/components/BeginnerActionGuide";
+import { CoinProConversionLink } from "@/components/CoinProConversionLink";
 import { RadarInsightPanel } from "@/components/RadarInsightPanel";
 import { TechnicalRadarPanel } from "@/components/TechnicalRadarPanel";
 import { LiquidationPressurePanel } from "@/components/LiquidationPressurePanel";
-import { getAltAnalysisGate, initialAltAnalysisGate, registerAltAnalysisSymbol } from "@/components/crypto/altAnalysisUsage";
+import { applyServerAltAnalysisUsage, getAltAnalysisGate, initialAltAnalysisGate } from "@/components/crypto/altAnalysisUsage";
 import {
   buildCoinBasicBeginnerSteps,
   buildCoinBeginnerSteps,
@@ -66,7 +77,9 @@ import {
   legacyStorageKeys,
   readLocalStorageWithLegacy,
   readMarketBriefingResponse,
+  MarketBriefingResponseError,
   readMarketCache,
+  removeAllMarketCaches,
   storageKey,
   writeLocalStorage,
   writeMarketCache
@@ -85,6 +98,7 @@ import { hasMarketEntitlement } from "@/lib/billing";
 import { useSupabaseAuth } from "@/lib/useSupabaseAuth";
 import { getChartThemeOptions, observeChartThemeChange } from "@/lib/chartTheme";
 import { marketAnalysisToRadarInsight, visibleRadarInsightForPlan } from "@/lib/radarInsight";
+import { recordUsageEvent } from "@/lib/usageMeter";
 import {
   MAJOR_STRENGTH_HELP,
   altSymbols,
@@ -250,26 +264,44 @@ function radarPulseClasses(tone: RadarPulseTone) {
 
 function compareNumber(webValue: number | null, pineValue: number | null | undefined, tolerancePct = 0.0005) {
   if (webValue === null || pineValue === null || pineValue === undefined || !Number.isFinite(Number(pineValue))) {
-    return { result: "대기", matched: false };
+    return { result: "비교 제외", matched: false, comparable: false };
   }
 
   const diff = Math.abs(webValue - Number(pineValue));
   const tolerance = Math.max(Math.abs(webValue) * tolerancePct, 1e-8);
   return {
     result: diff <= tolerance ? "일치" : `차이 ${formatPrice(diff)}`,
-    matched: diff <= tolerance
+    matched: diff <= tolerance,
+    comparable: true
   };
 }
 
 function compareOptionalValue(webValue: string, pineValue: string | undefined) {
-  if (!pineValue) {
-    return { result: "대기", matched: false };
+  if (!webValue || !pineValue) {
+    return { result: "비교 제외", matched: false, comparable: false };
   }
 
   return {
     result: webValue === pineValue ? "일치" : "차이",
-    matched: webValue === pineValue
+    matched: webValue === pineValue,
+    comparable: true
   };
+}
+
+function skippedParity(result: "비교 제외" | "신뢰 제외" | "기준 다름") {
+  return { result, matched: false, comparable: false } as const;
+}
+
+function applyParityBasis(
+  comparison: { result: string; matched: boolean; comparable: boolean },
+  basisComparable: boolean
+) {
+  return comparison.comparable && !basisComparable ? skippedParity("기준 다름") : comparison;
+}
+
+function pineOteZoneLabel(value: ReturnType<typeof pineOteComparison>["zone"]) {
+  if (value === "both") return "양방향";
+  return stateLabel(value);
 }
 
 function MiniMetric({ label, value }: { label: string; value: string }) {
@@ -359,14 +391,17 @@ export function LiveMarketChart({
   majorOnly = false,
   altOnly = false,
   selectedSymbol,
+  initialTimeframe,
   hideSymbolSelector = false
 }: {
   majorOnly?: boolean;
   altOnly?: boolean;
   selectedSymbol?: string;
+  initialTimeframe?: ChartTimeframe;
   hideSymbolSelector?: boolean;
 } = {}) {
-  const controlledSymbol = selectedSymbol && symbols.includes(selectedSymbol) ? selectedSymbol : null;
+  const controlledSymbol = selectedSymbol && /^[A-Z0-9]{2,30}USDT\.P$/.test(selectedSymbol)
+    && (!majorOnly || majorSymbols.includes(selectedSymbol)) && (!altOnly || !majorSymbols.includes(selectedSymbol)) ? selectedSymbol : null;
   const initialSymbol = controlledSymbol ?? (altOnly ? altSymbols[0] : majorSymbols[0]);
   const { profile } = useSupabaseAuth();
   const hasCoinPro = hasMarketEntitlement(profile?.plan, "crypto");
@@ -380,14 +415,13 @@ export function LiveMarketChart({
   const candleSeriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
   const priceLinesRef = useRef<IPriceLine[]>([]);
   const markersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
-  const pendingUserSelectedAltSymbolRef = useRef<string | null>(null);
   const marketRequestGenerationRef = useRef(0);
   const marketAbortRef = useRef<AbortController | null>(null);
   const briefingRequestGenerationRef = useRef(0);
   const briefingAbortRef = useRef<AbortController | null>(null);
 
   const [symbol, setSymbol] = useState(initialSymbol);
-  const [activeTimeframe, setActiveTimeframe] = useState<ChartTimeframe>("15m");
+  const [activeTimeframe, setActiveTimeframe] = useState<ChartTimeframe>(initialTimeframe ?? "15m");
   const [candles, setCandles] = useState<Candle[]>([]);
   const [analysis, setAnalysis] = useState<MarketAnalysis | null>(null);
   const [isLoading, setIsLoading] = useState(false);
@@ -428,7 +462,7 @@ export function LiveMarketChart({
     return otherSymbols.filter((item) => item.includes(query) || symbolLabel(item).includes(query));
   }, [otherSymbolQuery, otherSymbols]);
   const isOtherSymbolActive = otherSymbols.includes(symbol);
-  const chartTitle = altOnly ? "알트코인 레이더" : "코인 레이더";
+  const chartTitle = altOnly ? `${symbolLabel(symbol)} ${activeTimeframe} 현재 분석` : "코인 레이더";
   const chartDescription = altOnly
     ? "선택한 알트코인의 구조, 과열, 변동성, 브리핑을 BTC/ETH와 같은 방식으로 확인합니다."
     : "BTC와 ETH의 구조, 추세, 변동성, 시장 브리핑을 한 화면에서 확인합니다.";
@@ -436,14 +470,11 @@ export function LiveMarketChart({
   const visibleAltAnalysisGate = hasMounted ? altAnalysisGate : initialAltAnalysisGate(false);
   const cacheKey = buildMarketCacheKey({ symbol, activeTimeframe, analysisMode, msbMode, structureSensitivity });
 
-  const selectSymbol = useCallback((nextSymbol: string, options: { userSelected?: boolean } = {}) => {
-    if (altOnly && options.userSelected) {
-      pendingUserSelectedAltSymbolRef.current = nextSymbol;
-    }
+  const selectSymbol = useCallback((nextSymbol: string, _options: { userSelected?: boolean } = {}) => {
     setSymbol(nextSymbol);
     setShowOtherSymbols(false);
     setOtherSymbolQuery("");
-  }, [altOnly]);
+  }, []);
 
   useEffect(() => {
     setHasMounted(true);
@@ -493,7 +524,7 @@ export function LiveMarketChart({
     if (!controlledSymbol && storedSymbol && symbols.includes(storedSymbol) && (!altOnly || !majorSymbols.includes(storedSymbol))) {
       setSymbol(storedSymbol);
     }
-    if (storedTimeframe && chartTimeframes.includes(storedTimeframe)) {
+    if (!initialTimeframe && storedTimeframe && chartTimeframes.includes(storedTimeframe)) {
       setActiveTimeframe(storedTimeframe);
     }
     if (storedMode === "confirmed" || storedMode === "aggressive") {
@@ -508,7 +539,7 @@ export function LiveMarketChart({
     if ([5, 7, 9].includes(storedStructureSensitivity)) {
       setStructureSensitivity(storedStructureSensitivity);
     }
-  }, [altOnly, controlledSymbol]);
+  }, [altOnly, controlledSymbol, initialTimeframe]);
 
   useEffect(() => {
     if (controlledSymbol) return;
@@ -554,6 +585,10 @@ export function LiveMarketChart({
   }, [overlaySettings]);
 
   useEffect(() => {
+    if (isBasicAltView) {
+      removeAllMarketCaches();
+      return;
+    }
     const parsed = readMarketCache(cacheKey);
     if (!parsed) return;
 
@@ -562,7 +597,7 @@ export function LiveMarketChart({
       setAnalysis(parsed.analysis);
       setIsUsingCachedData(true);
     }
-  }, [analysis, cacheKey, candles.length]);
+  }, [analysis, cacheKey, candles.length, isBasicAltView]);
 
   const loadMarket = useCallback(async () => {
     const generation = ++marketRequestGenerationRef.current;
@@ -574,13 +609,34 @@ export function LiveMarketChart({
 
     try {
       if (altOnly) {
-        const currentGate = getAltAnalysisGate(hasCoinPro, symbol);
+        const usageResponse = await fetch(
+          "/api/crypto/alt-analysis-usage",
+          await withSupabaseAuth({
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ symbol }),
+            cache: "no-store",
+            signal: controller.signal
+          })
+        );
+        const usagePayload = (await usageResponse.json().catch(() => ({}))) as {
+          allowed?: boolean;
+          newlyCounted?: boolean;
+          error?: string;
+          usage?: { used?: number; limit?: number | null; remaining?: number | null };
+        };
+        if (controller.signal.aborted || generation !== marketRequestGenerationRef.current) return;
+        const currentGate = applyServerAltAnalysisUsage(symbol, hasCoinPro, {
+          allowed: usageResponse.ok && usagePayload.allowed === true,
+          newlyCounted: usagePayload.newlyCounted,
+          usage: usagePayload.usage
+        });
         setAltAnalysisGate(currentGate);
-
-        if (!currentGate.allowed) {
+        if (!usageResponse.ok || !currentGate.allowed) {
           setCandles([]);
           setAnalysis(null);
           setMarketBriefing({ status: "idle" });
+          setError(usagePayload.error ?? "알트 분석 사용량을 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.");
           return;
         }
       }
@@ -614,26 +670,20 @@ export function LiveMarketChart({
       setAnalysis(nextAnalysis);
       setIsUsingCachedData(false);
 
-      writeMarketCache(cacheKey, {
-        analysis: nextAnalysis,
-        candles: activeCandles
-      });
-      if (altOnly && pendingUserSelectedAltSymbolRef.current === symbol) {
-        setAltAnalysisGate(registerAltAnalysisSymbol(symbol, hasCoinPro));
-        pendingUserSelectedAltSymbolRef.current = null;
+      if (!isBasicAltView) {
+        writeMarketCache(cacheKey, {
+          analysis: nextAnalysis,
+          candles: activeCandles
+        });
       }
     } catch (loadError) {
       if (controller.signal.aborted || generation !== marketRequestGenerationRef.current) return;
-      const fallback = readMarketCache(cacheKey);
+      const fallback = isBasicAltView ? null : readMarketCache(cacheKey);
 
       if (fallback) {
         setCandles(fallback.candles);
         setAnalysis(fallback.analysis);
         setIsUsingCachedData(true);
-        if (altOnly && pendingUserSelectedAltSymbolRef.current === symbol) {
-          setAltAnalysisGate(registerAltAnalysisSymbol(symbol, hasCoinPro));
-          pendingUserSelectedAltSymbolRef.current = null;
-        }
         setError("실시간 데이터를 잠시 불러오지 못해 최근 레이더 판독값을 보여주고 있습니다.");
       } else {
         setError(loadError instanceof Error ? loadError.message : "시장 흐름을 잠시 확인하지 못했습니다.");
@@ -641,7 +691,7 @@ export function LiveMarketChart({
     } finally {
       if (generation === marketRequestGenerationRef.current) setIsLoading(false);
     }
-  }, [activeTimeframe, altOnly, analysisMode, cacheKey, effectiveTradingMode, hasCoinPro, msbMode, structureSensitivity, symbol]);
+  }, [activeTimeframe, altOnly, analysisMode, cacheKey, effectiveTradingMode, hasCoinPro, isBasicAltView, msbMode, structureSensitivity, symbol]);
 
   useEffect(() => {
     loadMarket();
@@ -899,10 +949,12 @@ export function LiveMarketChart({
         model: payload.model ?? "unknown",
         cached: Boolean(payload.cached)
       });
+      if (!payload.cached) recordUsageEvent("cryptoAiBriefing");
     } catch (briefingError) {
       if (controller.signal.aborted || generation !== briefingRequestGenerationRef.current) return;
       setMarketBriefing({
         status: "error",
+        code: briefingError instanceof MarketBriefingResponseError ? briefingError.code : null,
         message: briefingError instanceof Error ? briefingError.message : "AI 종합 피드백을 잠시 확인하지 못했습니다. 잠시 뒤 다시 시도해 주세요."
       });
     }
@@ -1134,12 +1186,28 @@ export function LiveMarketChart({
   const parityRows = useMemo<ParityRow[]>(() => {
     if (!activeAnalysis || !pineSnapshot) return [];
 
-    const pineMsbFromSnapshot = pineSnapshot.msb ? pineDirectionForTimeframe(pineSnapshot.msb, activeTimeframe) : "unknown";
-    const pineChochFromSnapshot = pineSnapshot.choch
-      ? pineDirectionForTimeframe(pineSnapshot.choch, activeTimeframe)
-      : "unknown";
-    const pineMsb = pineMsbFromSnapshot !== "unknown" ? pineMsbFromSnapshot : normalizePineDirection(pineSnapshot.market);
-    const pineChoch = pineChochFromSnapshot !== "unknown" ? pineChochFromSnapshot : normalizePineDirection(pineSnapshot.chochDir);
+    const pineMsbSample = pineDirectionComparisonForTimeframe(
+      pineSnapshot.msb,
+      pineSnapshot.market,
+      activeTimeframe,
+      pineSnapshot.mtfReliable,
+      pineSnapshot.chartTf
+    );
+    const pineChochSample = pineDirectionComparisonForTimeframe(
+      pineSnapshot.choch,
+      pineSnapshot.chochDir,
+      activeTimeframe,
+      pineSnapshot.mtfReliable,
+      pineSnapshot.chartTf
+    );
+    const pineMsb = pineMsbSample.direction;
+    const pineChoch = pineChochSample.direction;
+    const directionBasisComparable = pineDirectionBasisComparable(pineSnapshot, activeTimeframe, analysisMode, symbol);
+    const chartBasisComparable = pineChartBasisComparable(pineSnapshot, activeTimeframe, analysisMode, symbol);
+    const pineMsbComparable = pineMsbSample.comparable && directionBasisComparable;
+    const pineChochComparable = pineChochSample.comparable && directionBasisComparable;
+    const pineEma = pineEmaComparison(pineSnapshot, activeTimeframe, analysisMode, symbol);
+    const pineOte = pineOteComparison(pineSnapshot, activeTimeframe, analysisMode, symbol);
     const pineLatestFvg = pineSnapshot.latestFvg ??
       (pineSnapshot.fvgDir && pineSnapshot.fvgDir !== "none"
         ? {
@@ -1153,186 +1221,195 @@ export function LiveMarketChart({
       pineSnapshot.latestOb?.direction && pineSnapshot.latestOb.direction !== "none" ? pineSnapshot.latestOb.direction : undefined;
     const pineCisdDirection =
       pineSnapshot.latestCisd?.direction ?? (pineSnapshot.cisd && pineSnapshot.cisd !== "none" ? normalizePineDirection(pineSnapshot.cisd) : undefined);
+    const pineFvgBasisComparable = chartBasisComparable && pineSnapshot.latestFvg != null;
+    const pineCisdBasisComparable = chartBasisComparable && pineSnapshot.latestCisd != null;
     const rows: ParityRow[] = [
       {
         label: "MSB direction",
         web: stateLabel(activeAnalysis.msb),
         pine: stateLabel(pineMsb),
-        matched: activeAnalysis.msb === pineMsb,
-        result: activeAnalysis.msb === pineMsb ? "일치" : "차이",
+        comparable: pineMsbComparable,
+        matched: pineMsbComparable && activeAnalysis.msb === pineMsb,
+        result: !pineMsbComparable ? (pineMsbSample.reason === "unreliable" ? "신뢰 제외" : !directionBasisComparable || pineMsbSample.reason === "basis-mismatch" ? "기준 다름" : "비교 제외") : activeAnalysis.msb === pineMsb ? "일치" : "차이",
         importance: "core"
       },
       {
         label: "CHoCH direction",
         web: stateLabel(activeAnalysis.choch),
         pine: stateLabel(pineChoch),
-        matched: activeAnalysis.choch === pineChoch,
-        result: activeAnalysis.choch === pineChoch ? "일치" : "차이",
+        comparable: pineChochComparable,
+        matched: pineChochComparable && activeAnalysis.choch === pineChoch,
+        result: !pineChochComparable ? (pineChochSample.reason === "unreliable" ? "신뢰 제외" : !directionBasisComparable || pineChochSample.reason === "basis-mismatch" ? "기준 다름" : "비교 제외") : activeAnalysis.choch === pineChoch ? "일치" : "차이",
         importance: "core"
       },
       {
         label: "h0",
         web: activeAnalysis.debug.h0 ? formatPrice(activeAnalysis.debug.h0) : "-",
         pine: pineSnapshot.h0 ? formatPrice(Number(pineSnapshot.h0)) : "-",
-        ...compareNumber(activeAnalysis.debug.h0, pineSnapshot.h0),
+        ...applyParityBasis(compareNumber(activeAnalysis.debug.h0, pineSnapshot.h0), chartBasisComparable),
         importance: "major"
       },
       {
         label: "h1",
         web: activeAnalysis.debug.h1 ? formatPrice(activeAnalysis.debug.h1) : "-",
         pine: pineSnapshot.h1 ? formatPrice(Number(pineSnapshot.h1)) : "-",
-        ...compareNumber(activeAnalysis.debug.h1, pineSnapshot.h1),
+        ...applyParityBasis(compareNumber(activeAnalysis.debug.h1, pineSnapshot.h1), chartBasisComparable),
         importance: "major"
       },
       {
         label: "l0",
         web: activeAnalysis.debug.l0 ? formatPrice(activeAnalysis.debug.l0) : "-",
         pine: pineSnapshot.l0 ? formatPrice(Number(pineSnapshot.l0)) : "-",
-        ...compareNumber(activeAnalysis.debug.l0, pineSnapshot.l0),
+        ...applyParityBasis(compareNumber(activeAnalysis.debug.l0, pineSnapshot.l0), chartBasisComparable),
         importance: "major"
       },
       {
         label: "l1",
         web: activeAnalysis.debug.l1 ? formatPrice(activeAnalysis.debug.l1) : "-",
         pine: pineSnapshot.l1 ? formatPrice(Number(pineSnapshot.l1)) : "-",
-        ...compareNumber(activeAnalysis.debug.l1, pineSnapshot.l1),
+        ...applyParityBasis(compareNumber(activeAnalysis.debug.l1, pineSnapshot.l1), chartBasisComparable),
         importance: "major"
       },
       {
-        label: "EMA200 side",
-        web: stateLabel(activeAnalysis.ema200Side),
-        pine: stateLabel(pineSnapshot.ema200Side ?? "unknown"),
-        ...compareOptionalValue(activeAnalysis.ema200Side, pineSnapshot.ema200Side),
+        label: "EMA side",
+        web: `Radar EMA200 ${stateLabel(activeAnalysis.ema200Side)}`,
+        pine: `${pineEma.label} ${stateLabel(pineEma.side)}`,
+        ...(pineEma.available
+          ? pineEma.comparable
+            ? compareOptionalValue(activeAnalysis.ema200Side, pineEma.side)
+            : skippedParity("기준 다름")
+          : skippedParity("비교 제외")),
         importance: "major"
       },
       {
         label: "PD zone",
         web: stateLabel(activeAnalysis.premiumDiscount),
         pine: stateLabel(pineSnapshot.premiumDiscount ?? "unknown"),
-        ...compareOptionalValue(activeAnalysis.premiumDiscount, pineSnapshot.premiumDiscount),
+        ...applyParityBasis(compareOptionalValue(activeAnalysis.premiumDiscount, pineSnapshot.premiumDiscount), chartBasisComparable),
         importance: "major"
       },
       {
         label: "OTE zone",
         web: stateLabel(activeAnalysis.oteZone),
-        pine: stateLabel(pineSnapshot.oteZone ?? "unknown"),
-        ...compareOptionalValue(activeAnalysis.oteZone, pineSnapshot.oteZone),
+        pine: pineOteZoneLabel(pineOte.zone),
+        ...(pineOte.available
+          ? pineOte.comparable
+            ? compareOptionalValue(activeAnalysis.oteZone, pineOte.zone)
+            : skippedParity(pineOte.reliable ? "기준 다름" : "신뢰 제외")
+          : skippedParity("비교 제외")),
         importance: "major"
       },
       {
         label: "OB direction",
         web: activeAnalysis.latestOb ? stateLabel(activeAnalysis.latestOb.direction) : "-",
         pine: pineObDirection ? stateLabel(pineObDirection) : "-",
-        ...compareOptionalValue(activeAnalysis.latestOb?.direction ?? "", pineObDirection),
+        ...applyParityBasis(compareOptionalValue(activeAnalysis.latestOb?.direction ?? "", pineObDirection), chartBasisComparable),
         importance: "major"
       },
       {
         label: "OB top",
         web: activeAnalysis.latestOb ? formatPrice(activeAnalysis.latestOb.top) : "-",
         pine: pineSnapshot.latestOb?.top ? formatPrice(Number(pineSnapshot.latestOb.top)) : "-",
-        ...compareNumber(activeAnalysis.latestOb?.top ?? null, pineSnapshot.latestOb?.top),
+        ...applyParityBasis(compareNumber(activeAnalysis.latestOb?.top ?? null, pineSnapshot.latestOb?.top), chartBasisComparable),
         importance: "minor"
       },
       {
         label: "OB bottom",
         web: activeAnalysis.latestOb ? formatPrice(activeAnalysis.latestOb.bottom) : "-",
         pine: pineSnapshot.latestOb?.bottom ? formatPrice(Number(pineSnapshot.latestOb.bottom)) : "-",
-        ...compareNumber(activeAnalysis.latestOb?.bottom ?? null, pineSnapshot.latestOb?.bottom),
+        ...applyParityBasis(compareNumber(activeAnalysis.latestOb?.bottom ?? null, pineSnapshot.latestOb?.bottom), chartBasisComparable),
         importance: "minor"
       },
       {
         label: "FVG direction",
         web: activeAnalysis.latestFvg ? stateLabel(activeAnalysis.latestFvg.direction) : "-",
         pine: pineLatestFvg?.direction ? stateLabel(pineLatestFvg.direction) : "-",
-        ...compareOptionalValue(activeAnalysis.latestFvg?.direction ?? "", pineLatestFvg?.direction),
+        ...applyParityBasis(compareOptionalValue(activeAnalysis.latestFvg?.direction ?? "", pineLatestFvg?.direction), pineFvgBasisComparable),
         importance: "major"
       },
       {
         label: "FVG state",
         web: activeAnalysis.latestFvg?.state?.toUpperCase() ?? "-",
         pine: pineLatestFvg?.state?.toUpperCase() ?? "-",
-        ...compareOptionalValue(activeAnalysis.latestFvg?.state ?? "", pineLatestFvg?.state),
+        ...applyParityBasis(compareOptionalValue(activeAnalysis.latestFvg?.state ?? "", pineLatestFvg?.state), pineFvgBasisComparable),
         importance: "minor"
       },
       {
         label: "FVG top",
         web: activeAnalysis.latestFvg ? formatPrice(activeAnalysis.latestFvg.top) : "-",
         pine: pineLatestFvg?.top ? formatPrice(Number(pineLatestFvg.top)) : "-",
-        ...compareNumber(activeAnalysis.latestFvg?.top ?? null, pineLatestFvg?.top),
+        ...applyParityBasis(compareNumber(activeAnalysis.latestFvg?.top ?? null, pineLatestFvg?.top), pineFvgBasisComparable),
         importance: "minor"
       },
       {
         label: "FVG bottom",
         web: activeAnalysis.latestFvg ? formatPrice(activeAnalysis.latestFvg.bottom) : "-",
         pine: pineLatestFvg?.bottom ? formatPrice(Number(pineLatestFvg.bottom)) : "-",
-        ...compareNumber(activeAnalysis.latestFvg?.bottom ?? null, pineLatestFvg?.bottom),
+        ...applyParityBasis(compareNumber(activeAnalysis.latestFvg?.bottom ?? null, pineLatestFvg?.bottom), pineFvgBasisComparable),
         importance: "minor"
       },
       {
         label: "Sweep direction",
         web: activeAnalysis.latestSweep ? stateLabel(activeAnalysis.latestSweep.direction) : "-",
         pine: pineSnapshot.latestSweep?.direction ? stateLabel(pineSnapshot.latestSweep.direction) : "-",
-        ...compareOptionalValue(activeAnalysis.latestSweep?.direction ?? "", pineSnapshot.latestSweep?.direction),
+        ...applyParityBasis(compareOptionalValue(activeAnalysis.latestSweep?.direction ?? "", pineSnapshot.latestSweep?.direction), chartBasisComparable),
         importance: "minor"
       },
       {
         label: "Sweep level",
         web: activeAnalysis.latestSweep ? formatPrice(activeAnalysis.latestSweep.level) : "-",
         pine: pineSnapshot.latestSweep?.level ? formatPrice(Number(pineSnapshot.latestSweep.level)) : "-",
-        ...compareNumber(activeAnalysis.latestSweep?.level ?? null, pineSnapshot.latestSweep?.level),
+        ...applyParityBasis(compareNumber(activeAnalysis.latestSweep?.level ?? null, pineSnapshot.latestSweep?.level), chartBasisComparable),
         importance: "minor"
       },
       {
         label: "CISD direction",
         web: activeAnalysis.latestCisd ? stateLabel(activeAnalysis.latestCisd.direction) : "-",
         pine: pineCisdDirection ? stateLabel(pineCisdDirection) : "-",
-        ...compareOptionalValue(activeAnalysis.latestCisd?.direction ?? "", pineCisdDirection),
+        ...applyParityBasis(compareOptionalValue(activeAnalysis.latestCisd?.direction ?? "", pineCisdDirection), pineCisdBasisComparable),
         importance: "minor"
       },
       {
         label: "CISD level",
         web: activeAnalysis.latestCisd ? formatPrice(activeAnalysis.latestCisd.level) : "-",
         pine: pineSnapshot.latestCisd?.level ? formatPrice(Number(pineSnapshot.latestCisd.level)) : "-",
-        ...compareNumber(activeAnalysis.latestCisd?.level ?? null, pineSnapshot.latestCisd?.level),
+        ...applyParityBasis(compareNumber(activeAnalysis.latestCisd?.level ?? null, pineSnapshot.latestCisd?.level), pineCisdBasisComparable),
         importance: "minor"
       },
       {
         label: "hiPts count",
         web: String(activeAnalysis.debug.hiCount),
         pine: pineSnapshot.hiCount === undefined ? "-" : String(pineSnapshot.hiCount),
-        matched: pineSnapshot.hiCount === activeAnalysis.debug.hiCount,
-        result: pineSnapshot.hiCount === activeAnalysis.debug.hiCount ? "일치" : "차이",
+        ...applyParityBasis({
+          comparable: pineSnapshot.hiCount !== undefined,
+          matched: pineSnapshot.hiCount !== undefined && pineSnapshot.hiCount === activeAnalysis.debug.hiCount,
+          result: pineSnapshot.hiCount === undefined ? "비교 제외" : pineSnapshot.hiCount === activeAnalysis.debug.hiCount ? "일치" : "차이"
+        }, chartBasisComparable),
         importance: "minor"
       },
       {
         label: "loPts count",
         web: String(activeAnalysis.debug.loCount),
         pine: pineSnapshot.loCount === undefined ? "-" : String(pineSnapshot.loCount),
-        matched: pineSnapshot.loCount === activeAnalysis.debug.loCount,
-        result: pineSnapshot.loCount === activeAnalysis.debug.loCount ? "일치" : "차이",
+        ...applyParityBasis({
+          comparable: pineSnapshot.loCount !== undefined,
+          matched: pineSnapshot.loCount !== undefined && pineSnapshot.loCount === activeAnalysis.debug.loCount,
+          result: pineSnapshot.loCount === undefined ? "비교 제외" : pineSnapshot.loCount === activeAnalysis.debug.loCount ? "일치" : "차이"
+        }, chartBasisComparable),
         importance: "minor"
       }
     ];
 
     return rows.filter((row) => row.web !== "-" || row.pine !== "-");
-  }, [activeAnalysis, activeTimeframe, pineSnapshot]);
+  }, [activeAnalysis, activeTimeframe, analysisMode, pineSnapshot, symbol]);
 
   const parityScore = useMemo(() => {
-    if (!parityRows.length) return null;
-    const weighted = parityRows.reduce(
-      (acc, row) => {
-        const weight = row.importance === "core" ? 3 : row.importance === "major" ? 2 : 1;
-        return {
-          total: acc.total + weight,
-          matched: acc.matched + (row.matched ? weight : 0)
-        };
-      },
-      { total: 0, matched: 0 }
-    );
-    return Math.round((weighted.matched / weighted.total) * 100);
+    return calculatePineParityScore(parityRows);
   }, [parityRows]);
 
-  const parityMismatches = useMemo(() => parityRows.filter((row) => !row.matched), [parityRows]);
+  const parityMismatches = useMemo(() => parityRows.filter((row) => row.comparable && !row.matched), [parityRows]);
+  const parityComparableCount = parityRows.reduce((count, row) => count + (row.comparable ? 1 : 0), 0);
+  const paritySkippedCount = parityRows.length - parityComparableCount;
 
   const groupedReasons = useMemo(() => {
     if (!analysis) {
@@ -1551,6 +1628,8 @@ export function LiveMarketChart({
           : "scroll-mt-24 rounded-ui-lg bg-ui-panel p-4 pb-6 sm:p-5"
       }
     >
+      <details open={!altOnly} className={altOnly ? "mb-3 border-b border-ui-line pb-2" : ""}>
+        <summary className={altOnly ? "min-h-10 cursor-pointer py-2 text-xs font-semibold text-ui-muted" : "hidden"}>분석 시간대·관점 설정 · {activeTimeframe}</summary>
       <CryptoControlBar
         timeframes={modeTimeframes}
         activeTimeframe={activeTimeframe}
@@ -1559,6 +1638,8 @@ export function LiveMarketChart({
         activeMode={radarProfile}
         onModeChange={setRadarProfile}
       />
+      {altOnly ? renderStructureCriteriaPanel() : null}
+      </details>
 
       <div className="flex flex-col gap-4">
         <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
@@ -1574,9 +1655,9 @@ export function LiveMarketChart({
             >
               <BarChart3 size={21} aria-hidden />
             </div>
-            <div>
+            <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
-                <h2 className={isMajorScreen ? "text-ui-heading font-semibold tracking-tight text-ui-text" : "text-xl font-black text-white"}>{chartTitle}</h2>
+                <h2 className={isMajorScreen ? "text-ui-heading font-semibold tracking-tight text-ui-text" : "break-all text-xl font-black text-white"}>{chartTitle}</h2>
                 {!isMajorScreen ? (
                   <span className="rounded-ui-sm bg-ui-active px-2 py-0.5 text-[10px] font-black uppercase tracking-wider text-ui-text">
                     Live
@@ -1692,6 +1773,7 @@ export function LiveMarketChart({
 
       {altOnly ? (
         <CryptoAltAnalysisGateBanner
+          symbol={symbol}
           hasCoinPro={hasCoinPro}
           allowed={visibleAltAnalysisGate.allowed}
           limit={visibleAltAnalysisGate.limit}
@@ -1699,10 +1781,11 @@ export function LiveMarketChart({
         />
       ) : null}
 
-      {renderStructureCriteriaPanel()}
+      {!altOnly ? renderStructureCriteriaPanel() : null}
 
       {altOnly && !visibleAltAnalysisGate.allowed ? (
         <CryptoAltAnalysisLimitNotice
+          selectedSymbol={symbol}
           limit={visibleAltAnalysisGate.limit}
           symbols={visibleAltAnalysisGate.symbols}
           onSelectSymbol={selectSymbol}
@@ -1719,7 +1802,8 @@ export function LiveMarketChart({
             summaryMetrics={isMajorScreen ? buildMajorSummaryMetrics(analysis, activeAnalysis, visibleRadarInsight) : undefined}
           />
           {!isMajorScreen ? (
-          <div>
+          <details open={!altOnly}>
+            <summary className={altOnly ? "min-h-10 cursor-pointer py-2 text-xs font-semibold text-ui-muted" : "hidden"}>이 분석을 읽는 순서 확인</summary>
             <BeginnerActionGuide
               title="지금은 이 순서로 보면 됩니다"
               summary={
@@ -1751,7 +1835,7 @@ export function LiveMarketChart({
                   : "Basic 안내는 판단 보조 요약입니다. 실제 판단에 필요한 조건, 손절·해석을 다시 볼 기준, 세부 위험은 Pro에서 전체 맥락으로 확인합니다."
               }
             />
-          </div>
+          </details>
           ) : null}
         </CryptoSummarySection>
       ) : (
@@ -1990,7 +2074,7 @@ export function LiveMarketChart({
             <LiquidationPressurePanel symbol={symbol} timeframe={activeTimeframe} />
           ) : null}
 
-          {analysis && activeAnalysis && ((isMajorScreen && !hasCoinPro) || isBasicAltView) ? (
+          {analysis && activeAnalysis && isBasicAltView ? (
             <CryptoAiBriefingGateNotice isBasicAltView={isBasicAltView} />
           ) : analysis && activeAnalysis ? (
             <div
@@ -2008,7 +2092,9 @@ export function LiveMarketChart({
                     {isMajorScreen ? "차트 내용을 짧게 정리합니다." : "감지된 구조 전체를 AI가 종합해서 정리합니다."}
                   </h3>
                   <p className="mt-2 text-sm leading-6 text-slate-400">
-                    {isMajorScreen
+                    {!hasCoinPro
+                      ? "Basic은 개인화 AI 새 브리핑을 하루 1회 생성할 수 있습니다. 같은 결과의 캐시 재열람은 차감되지 않습니다."
+                      : isMajorScreen
                       ? "차트 구조와 기술 지표를 한 문단으로 정리합니다."
                       : radarProfile === "technical"
                       ? "선택 코인의 추세, 모멘텀, 변동성, 거래량 지표를 중심으로 시장 해석을 정리합니다."
@@ -2080,7 +2166,21 @@ export function LiveMarketChart({
                   </>
                 ) : null}
                 {marketBriefing.status === "error" ? (
-                  <p className="text-sm leading-6 text-signal-danger">{marketBriefing.message}</p>
+                  <div>
+                    <p className="text-sm leading-6 text-signal-danger">{marketBriefing.message}</p>
+                    {marketBriefing.code === "daily_limit" && !hasCoinPro ? (
+                      <CoinProConversionLink
+                        source="ai-limit"
+                        placement="ai_daily_limit"
+                        routeKey={altOnly ? "alts" : "spot"}
+                        symbol={symbol}
+                        surface={altOnly ? "alts" : "spot"}
+                        className="mt-3 inline-flex min-h-10 items-center justify-center rounded-md bg-accent-blue px-4 text-sm font-black text-slate-950"
+                      >
+                        Coin Pro AI 24회와 감시 흐름 보기
+                      </CoinProConversionLink>
+                    ) : null}
+                  </div>
                 ) : null}
               </div>
             </div>
@@ -2795,7 +2895,7 @@ export function LiveMarketChart({
               {showDebug ? (
                 <>
                   <p className="mt-2 text-xs leading-5 text-slate-400">
-                    현재 Chart Radar가 읽은 구조 값입니다. 같은 코인과 타임프레임으로 TradingView 지표와 비교하면 판독 차이를 빠르게 확인할 수 있습니다.
+                    현재 차트 레이더가 읽은 구조 값입니다. 같은 코인과 타임프레임으로 TradingView 지표와 비교하면 판독 차이를 빠르게 확인할 수 있습니다.
                   </p>
                   <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
                     <MiniMetric label="h0" value={activeAnalysis.debug.h0 ? formatPrice(activeAnalysis.debug.h0) : "-"} />
@@ -2812,7 +2912,7 @@ export function LiveMarketChart({
                       <div>
                         <h4 className="text-sm font-bold text-white">Pine 기준값 일치율</h4>
                         <p className="mt-1 text-xs leading-5 text-slate-400">
-                          Pine 지표에서 복사한 값이나 직접 적은 key=value 값을 넣으면 Chart Radar 판독값과 바로 비교합니다.
+                          Pine 지표에서 복사한 값이나 직접 적은 key=value 값을 넣으면 차트 레이더 판독값과 바로 비교합니다.
                         </p>
                       </div>
                       {parityScore !== null ? (
@@ -2844,16 +2944,17 @@ export function LiveMarketChart({
                       className="mt-3 min-h-24 w-full rounded-ui-sm border border-ui-line bg-ui-panel px-3 py-2 text-xs leading-5 text-slate-200 outline-none focus:border-accent-blue"
                     />
                     <p className="mt-2 text-[11px] leading-5 text-slate-500">
-                      지원 필드: market, chochDir, h0/h1/l0/l1, msb.{activeTimeframe}, choch.{activeTimeframe}, latestOb.*, latestFvg.*, fvgDir/fvgTop/fvgBottom, latestSweep.*, latestCisd.*, cisd
+                      지원 필드: schemaVersion, chartTf, barConfirmed, confirmedRequested, msb/choch, mtfReliable, emaLength/emaSide/emaSmooth, ote/oteZone, market, chochDir, h0/h1/l0/l1, latestOb.*, latestFvg.*, latestSweep.*, latestCisd.*, cisd · v2.48 OTE/FVG/CISD 별칭은 기준 차이로 정보만 표시
                     </p>
                     {pineSnapshotInput.trim() && !pineSnapshot ? (
                       <p className="mt-2 text-xs text-signal-danger">입력값을 읽지 못했습니다. JSON 또는 market=1, h0=... 형태로 넣어주세요.</p>
                     ) : null}
                     {parityRows.length > 0 ? (
-                      <div className="mt-3 grid gap-3 sm:grid-cols-3">
+                      <div className="mt-3 grid gap-3 sm:grid-cols-4">
                         <MiniMetric label="핵심 일치율" value={parityScore !== null ? `${parityScore}%` : "-"} />
-                        <MiniMetric label="대조 항목 수" value={String(parityRows.length)} />
+                        <MiniMetric label="대조 가능 항목" value={String(parityComparableCount)} />
                         <MiniMetric label="어긋난 항목" value={String(parityMismatches.length)} />
+                        <MiniMetric label="비교 제외" value={String(paritySkippedCount)} />
                       </div>
                     ) : null}
                     {parityMismatches.length > 0 ? (
@@ -2899,7 +3000,7 @@ export function LiveMarketChart({
                             </span>
                             <span>{row.web}</span>
                             <span>{row.pine}</span>
-                            <span className={row.matched ? "font-bold text-signal-success" : "font-bold text-signal-warning"}>
+                            <span className={!row.comparable ? "font-semibold text-slate-500" : row.matched ? "font-bold text-signal-success" : "font-bold text-signal-warning"}>
                               {row.result}
                             </span>
                           </div>

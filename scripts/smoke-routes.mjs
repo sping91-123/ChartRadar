@@ -28,6 +28,7 @@ const pageChecks = [
   "/",
   "/account",
   "/account/delete",
+  "/account/exchanges",
   "/admin/entitlements",
   "/alerts?market=global",
   "/auth/callback",
@@ -37,6 +38,9 @@ const pageChecks = [
   "/crypto/alertlist",
   "/crypto/alertset",
   "/crypto/home",
+  "/crypto/price-alert",
+  "/crypto/liquidation-alert",
+  "/crypto/tracking",
   "/crypto/perpetual",
   "/crypto/perpetual/alts",
   "/crypto/review",
@@ -47,6 +51,7 @@ const pageChecks = [
   "/global/assets",
   "/journal",
   "/learn",
+  "/notices",
   "/login",
   "/menu",
   "/privacy",
@@ -56,6 +61,9 @@ const pageChecks = [
   "/stocks",
   "/terms"
 ].map((path) => ({ label: path, path }));
+
+const devLoginExpected=process.env.EVENT_RADAR_MODE==="local" && !process.env.VERCEL;
+pageChecks.push({label:"Development login isolation",path:"/dev/event-login",expectedStatus:devLoginExpected?[200]:[200,404],checkLogin:true});
 
 const newsPageChecks = ["/crypto/news", "/news?market=global"].map((path) => ({
   label: `${path} (${newsImpactRuntimeMode} read view)`,
@@ -214,16 +222,63 @@ const protectedApiChecks = [
     method: "POST",
     body: { snapshotId: "70000000-0000-4000-8000-000000000001" },
     expectedStatus: [401]
+  },
+  {
+    label: "Exchange connection list requires login",
+    path: "/api/exchange-connections",
+    expectedStatus: [401]
+  },
+  {
+    label: "Exchange connection create requires login",
+    path: "/api/exchange-connections",
+    method: "POST",
+    body: {},
+    expectedStatus: [401]
+  },
+  {
+    label: "Exchange sync requires login",
+    path: "/api/exchange-connections/70000000-0000-4000-8000-000000000001/sync",
+    method: "POST",
+    body: {},
+    expectedStatus: [401]
+  },
+  {
+    label: "Exchange disconnect requires login",
+    path: "/api/exchange-connections/70000000-0000-4000-8000-000000000001",
+    method: "DELETE",
+    expectedStatus: [401]
+  },
+  {
+    label: "Exchange cron requires secret",
+    path: "/api/exchange-sync",
+    expectedStatus: [401]
+  },
+  {
+    label: "Exchange journal trades require login",
+    path: "/api/journal/trades",
+    expectedStatus: [401]
+  },
+  {
+    label: "Exchange journal analytics require login",
+    path: "/api/journal/analytics",
+    expectedStatus: [401]
+  },
+  {
+    label: "Exchange journal review requires login",
+    path: "/api/journal/trades/70000000-0000-4000-8000-000000000001/review",
+    method: "PATCH",
+    body: {},
+    expectedStatus: [401]
   }
 ];
 
 const checks = [...pageChecks, ...newsPageChecks, ...redirectChecks, ...assetChecks, ...disabledBillingChecks, ...protectedApiChecks];
 
-function walkPageFiles(directory) {
+function walkPageFiles(directory, include) {
   if (!existsSync(directory)) return [];
   return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
     const absolutePath = join(directory, entry.name);
-    return entry.isDirectory() ? walkPageFiles(absolutePath) : entry.name === "page.tsx" ? [absolutePath] : [];
+    return entry.isDirectory() ? walkPageFiles(absolutePath, include) : include(entry.name) ? [absolutePath] : [];
   });
 }
 
@@ -234,7 +289,12 @@ function routeFromPageFile(filePath) {
 }
 
 const manifestRoutes = new Set(checks.map((check) => new URL(check.path, baseUrl).pathname));
-const pageRoutes = walkPageFiles(join(root, "src", "app")).map(routeFromPageFile).sort();
+const pagesDirectory = join(root, "src", "pages");
+const publicPages = walkPageFiles(pagesDirectory, name => !name.startsWith("_") && name.endsWith(".tsx"))
+  .map(file => "/" + relative(pagesDirectory, file).split(sep).join("/").replace(/\.tsx$/, ""))
+  .filter(route => !route.startsWith("/api/"))
+  .map(route => route.replace(/\/index$/, "") || "/");
+const pageRoutes = [...walkPageFiles(join(root, "src", "app"), name => name === "page.tsx").map(routeFromPageFile), ...publicPages].sort();
 const missingRoutes = pageRoutes.filter((route) => !manifestRoutes.has(route));
 if (missingRoutes.length > 0) {
   console.error(`FAIL smoke manifest에 없는 page route: ${missingRoutes.join(", ")}`);
@@ -262,7 +322,9 @@ async function fetchWithTimeout(check) {
       signal: controller.signal,
       redirect: "manual"
     });
-    const detail = (await response.text()).slice(0, 180).replace(/\s+/g, " ").trim();
+    const bodyText=await response.text();
+    const validLogin=!check.checkLogin || (devLoginExpected ? /<input[^>]*type="password"/.test(bodyText) : !/<input[^>]*type="password"/.test(bodyText) && (response.status===404 || bodyText.includes("찾는 페이지가 없습니다")));
+    const detail = bodyText.slice(0, 180).replace(/\s+/g, " ").trim();
     const expectedStatus = check.expectedStatus ?? [200, 201, 202, 204];
     const actualLocation = normalizedLocation(response.headers.get("location"));
     const locationMatches = !check.expectedLocation || actualLocation === check.expectedLocation;
@@ -271,7 +333,7 @@ async function fetchWithTimeout(check) {
       status: response.status,
       actualLocation,
       detail,
-      ok: expectedStatus.includes(response.status) && locationMatches
+      ok: expectedStatus.includes(response.status) && locationMatches && validLogin
     };
   } catch (error) {
     return { check, status: "ERR", actualLocation: "", detail: error instanceof Error ? error.message : String(error), ok: false };

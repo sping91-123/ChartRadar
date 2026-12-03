@@ -1,4 +1,4 @@
-import { cryptoAlertConditionLimit } from "@/lib/billing";
+import { cryptoAlertConditionLimit } from "@/lib/coinCapabilities";
 import { hasEffectiveScope, resolveEffectiveEntitlement } from "@/lib/effectiveEntitlement";
 import { isMonitorConditionMet, perpetualDecisionEngineVersion, type PerpetualDecisionSnapshot } from "@/lib/perpetualDecisionSnapshot";
 import { allowsPerpetualPushMarket, isUuid, monitorNotificationCopy, perpetualPushDeliveryStatus, type PerpetualMonitorRow } from "@/lib/perpetualMonitor";
@@ -27,6 +27,7 @@ import {
 } from "@/lib/server/perpetualRevenueCore";
 import { supabaseAdminAuth, supabaseAdminRestAll, supabaseAdminRpc } from "@/lib/server/supabaseAdmin";
 import type { SupabaseUser } from "@/lib/supabase";
+import { readWatchContext } from "@/lib/personalMonitor";
 
 export interface PerpetualMonitorScanResult {
   enabled: boolean;
@@ -315,14 +316,15 @@ export async function runPerpetualMonitorScan(options: PerpetualMonitorScanOptio
       result.triggered += 1;
       if (dryRun) continue;
 
-      const copy = monitorNotificationCopy(row.condition);
+      const copy = monitorNotificationCopy(row.condition, snapshot);
       const payload = {
         type: "perpetual_scenario",
         destination: "perpetual_snapshot",
         asset,
         snapshotId: snapshot.id,
         monitorId: row.id,
-        conditionId: row.condition_id
+        conditionId: row.condition_id,
+        watchContext: readWatchContext(row.condition)
       };
       const claimed = await claimPerpetualMonitorTrigger({
         monitorId: row.id,

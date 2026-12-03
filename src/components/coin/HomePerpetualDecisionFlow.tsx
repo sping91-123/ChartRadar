@@ -1,21 +1,35 @@
 "use client";
+import { startVisiblePolling } from "@/lib/visiblePolling";
 
 import Link from "next/link";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Activity, AlertTriangle, ArrowRight, Bell, BookOpen, Clock3, Database, Loader2, Newspaper, RefreshCw, ShieldCheck } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type RefObject } from "react";
+import { AlertTriangle, ArrowRight, Clock3, Database, Loader2, RefreshCw, Settings2 } from "lucide-react";
 import { CoinRadarHomePanel } from "@/components/coin/CoinRadarHomePanel";
-import { HomeInterestCoinPrices } from "@/components/coin/HomeInterestCoinPrices";
+import { HomeInterestAnalysisSummary } from "@/components/coin/HomeInterestAnalysisSummary";
+import { DecisionWorkspace } from "@/components/coin/DecisionWorkspace";
+import { HomeInterestCoinSettingsDialog } from "@/components/coin/HomeInterestCoinSettingsDialog";
+import { HomeQualifiedTimeframeDirection } from "@/components/coin/HomeQualifiedTimeframeDirection";
 import { PerpetualDecisionChart } from "@/components/coin/PerpetualDecisionChart";
 import { MacroTicker } from "@/components/MacroTicker";
+import { PullToRefresh, usePullToRefreshRegistration } from "@/components/PullToRefresh";
 import { ActionButton, StatusPill } from "@/components/ui/DesignPrimitives";
 import { withSupabaseAuth } from "@/lib/authFetch";
-import { beginnerTerm, decisionStateLabel, flowDirectionLabel, monitorConditionHeading, plainDirection, pressureDirectionLabel, qualityLabel } from "@/lib/perpetualDecisionCopy";
+import { hasMarketEntitlement } from "@/lib/billing";
+import { homePerpetualHref } from "@/lib/perpetualActivation";
+import {
+  defaultHomeInterestCoin,
+  homeInterestCoinsStorageKey,
+  readHomeInterestCoins,
+  sameHomeCoin,
+  writeHomeInterestCoins,
+  type HomeInterestCoin
+} from "@/lib/homeInterestCoins";
+import { canonicalAssetForHomeCoin } from "@/lib/homeInterestRouting";
+import { homeTimeframeGroupLabel, resolveHomeTimeframeSignal } from "@/lib/homeTimeframeSignal";
+import { monitorAlertCopy, monitorConditionDisplayLabel, monitorConditionHeading, monitorConditionOutcomeCopy, plainDecisionText, qualityLabel } from "@/lib/perpetualDecisionCopy";
 import type { CryptoHomeTicker } from "@/lib/server/cryptoExchangeData";
 import type { PerpetualAsset, PerpetualDecisionSnapshot, SnapshotQuality } from "@/lib/perpetualDecisionSnapshot";
 import type { PerpetualSnapshotCapabilities, PerpetualSnapshotResponse } from "@/lib/perpetualApi";
-import type { NewsImpactListResponse } from "@/lib/newsImpact";
-import { selectMeaningfulNewsImpactEvent } from "@/lib/newsImpactSort";
-import { newsImpactClassificationLabel, newsImpactTone } from "@/lib/newsImpactPresentation";
 import { comparePerpetualShadowDecision, type LegacyPerpetualDirection } from "@/lib/perpetualShadowComparison";
 import {
   buildStalePerpetualDecisionFallback,
@@ -43,22 +57,15 @@ const sourceCopy: Record<keyof PerpetualDecisionSnapshot["sourceStatus"], string
 };
 
 function qualityCopy(quality: SnapshotQuality) {
-  if (quality === "ready") return { label: qualityLabel(quality), tone: "long" as const };
+  if (quality === "ready") return { label: qualityLabel(quality), tone: "info" as const };
   if (quality === "partial") return { label: qualityLabel(quality), tone: "watch" as const };
   return { label: qualityLabel(quality), tone: "risk" as const };
-}
-
-function stateCopy(state: PerpetualDecisionSnapshot["summary"]["state"]) {
-  if (state === "upside_watch") return { label: decisionStateLabel(state), tone: "long" as const };
-  if (state === "downside_watch") return { label: decisionStateLabel(state), tone: "short" as const };
-  if (state === "risk") return { label: decisionStateLabel(state), tone: "risk" as const };
-  return { label: decisionStateLabel(state), tone: "watch" as const };
 }
 
 function formatAsOf(value: string) {
   const date = new Date(value);
   if (!Number.isFinite(date.getTime())) return "시각 확인 필요";
-  return new Intl.DateTimeFormat("ko-KR", { hour: "2-digit", minute: "2-digit", hour12: false }).format(date);
+  return new Intl.DateTimeFormat("ko-KR", { timeZone: "Asia/Seoul", hour: "2-digit", minute: "2-digit", hour12: false }).format(date);
 }
 
 function formatPrice(value: number) {
@@ -114,93 +121,94 @@ function SnapshotShadowProbe() {
   return null;
 }
 
-function HomeMarketWatch() {
-  return (
-    <section className="border-t border-ui-line pt-3" aria-labelledby="home-market-watch-title">
-      <h2 id="home-market-watch-title" className="text-sm font-black text-ui-text">관심코인 시세</h2>
-      <p className="mt-0.5 text-xs leading-5 text-ui-muted">다른 거래소와 알트는 시장 관찰용 시세이며, 위의 BTC·ETH 선물 분석과는 분리해 보여드립니다.</p>
-      <div className="mt-3"><HomeInterestCoinPrices /></div>
-    </section>
-  );
+function homeCoinDomKey(coin: HomeInterestCoin) {
+  return `${coin.exchangeId}-${coin.symbol}`.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
 }
 
-function HomeNewsImpactStrip({ asset, snapshotId }: {
-  asset: PerpetualAsset;
-  snapshotId: string;
+function homeCoinTabId(coin: HomeInterestCoin) {
+  return `home-analysis-coin-${homeCoinDomKey(coin)}`;
+}
+
+function HomeInterestTabs({
+  coins,
+  activeCoin,
+  isPaid,
+  onSelect,
+  onOpenSettings,
+  settingsOpen,
+  settingsButtonRef
+}: {
+  coins: HomeInterestCoin[];
+  activeCoin: HomeInterestCoin;
+  isPaid: boolean;
+  onSelect: (coin: HomeInterestCoin) => void;
+  onOpenSettings: () => void;
+  settingsOpen: boolean;
+  settingsButtonRef: RefObject<HTMLButtonElement | null>;
 }) {
-  const { session } = useSupabaseAuth();
-  const [payload, setPayload] = useState<NewsImpactListResponse | null>(null);
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
-  useEffect(() => {
-    const controller = new AbortController();
-    setPayload(null);
-    void (async () => {
-      try {
-        const params = new URLSearchParams({ market: "crypto", asset, limit: "3", snapshot: snapshotId });
-        const response = await fetch(`/api/news-impact?${params.toString()}`, await withSupabaseAuth({ cache: "no-store", signal: controller.signal }));
-        const next = (await response.json().catch(() => ({}))) as NewsImpactListResponse;
-        if (!controller.signal.aborted && response.ok) {
-          setPayload(next);
-        }
-      } catch {
-        // Home decision remains primary when the optional official-event overlay is unavailable.
-      }
-    })();
-    return () => controller.abort();
-  }, [asset, session?.accessToken, snapshotId]);
+  const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
+    let nextIndex: number | null = null;
+    if (event.key === "ArrowRight") nextIndex = (index + 1) % coins.length;
+    if (event.key === "ArrowLeft") nextIndex = (index - 1 + coins.length) % coins.length;
+    if (event.key === "Home") nextIndex = 0;
+    if (event.key === "End") nextIndex = coins.length - 1;
+    if (nextIndex === null) return;
+    event.preventDefault();
+    onSelect(coins[nextIndex]);
+    tabRefs.current[nextIndex]?.focus();
+  };
 
-  const event = selectMeaningfulNewsImpactEvent(payload?.events ?? []);
-  if (!payload) return null;
-  if (!event) {
-    const delayed = payload.quality !== "ready";
-    const leveragedNet = payload.marketBrief?.weeklyPositioning?.leveragedFundsNet;
-    const positioningCopy = typeof leveragedNet === "number"
-      ? `CFTC 주간·지연 자료 · 레버리지 펀드는 ${leveragedNet >= 0 ? "매수" : "매도"} 계약이 ${Math.abs(Math.round(leveragedNet)).toLocaleString("ko-KR")}개 더 많음`
-      : null;
-    return (
-      <Link
-        href={`/crypto/news?asset=${asset}&source=home`}
-        className="mt-2 flex min-h-9 min-w-0 items-center gap-2 border-l-2 border-ui-line bg-ui-inset/45 px-2.5 py-1.5 text-[11px] font-semibold text-ui-muted transition hover:bg-ui-inset"
-      >
-        <StatusPill tone={delayed ? "risk" : "watch"} className="min-h-5 shrink-0 px-1.5 text-[10px]">공식 뉴스</StatusPill>
-        <span className="min-w-0 flex-1 truncate">{delayed ? "공식 출처 갱신 지연 · 상태 확인" : positioningCopy ?? "연결된 공식 출처에 새 BTC·ETH 사건 없음 · 최근 자료 보기"}</span>
-        <ArrowRight size={13} className="shrink-0 text-ui-brand" aria-hidden />
-      </Link>
-    );
-  }
-  if (payload.mode === "shadow") {
-    return (
-      <Link
-        href={`/crypto/news?asset=${asset}&event=${event.id}&source=home`}
-        className="mt-2 flex min-h-9 min-w-0 items-center gap-2 border-l-2 border-ui-brand bg-ui-inset/55 px-2.5 py-1.5 text-[11px] font-semibold text-ui-muted transition hover:bg-ui-inset"
-      >
-        <StatusPill tone="watch" className="min-h-5 shrink-0 px-1.5 text-[10px]">공식 발표</StatusPill>
-        <span className="min-w-0 flex-1 truncate">{event.headline}</span>
-        <ArrowRight size={13} className="shrink-0 text-ui-brand" aria-hidden />
-      </Link>
-    );
-  }
-  if (!event.reaction || event.reaction.classification === "insufficient_data") {
-    return (
-      <Link
-        href={`/crypto/news?asset=${asset}&event=${event.id}&source=home&snapshot=${encodeURIComponent(snapshotId)}`}
-        className="mt-2 flex min-h-9 min-w-0 items-center gap-2 border-l-2 border-ui-watch bg-ui-inset/45 px-2.5 py-1.5 text-[11px] font-semibold text-ui-muted transition hover:bg-ui-inset"
-      >
-        <StatusPill tone="watch" className="min-h-5 shrink-0 px-1.5 text-[10px]">반응 확인 중</StatusPill>
-        <span className="min-w-0 flex-1 truncate">{event.headline} · 발표 전후 자료 비교 중</span>
-        <ArrowRight size={13} className="shrink-0 text-ui-brand" aria-hidden />
-      </Link>
-    );
-  }
   return (
-    <Link
-      href={`/crypto/news?asset=${asset}&event=${event.id}&source=home&snapshot=${encodeURIComponent(snapshotId)}`}
-      className="mt-2 flex min-h-9 min-w-0 items-center gap-2 border-l-2 border-ui-brand bg-ui-inset/55 px-2.5 py-1.5 text-[11px] font-semibold text-ui-muted transition hover:bg-ui-inset"
-    >
-      <StatusPill tone={newsImpactTone(event.reaction.classification)} className="min-h-5 shrink-0 px-1.5 text-[10px]">{newsImpactClassificationLabel(event.reaction.classification)}</StatusPill>
-      <span className="min-w-0 flex-1 truncate">공식 발표·공시 · {event.headline}</span>
-      <ArrowRight size={13} className="shrink-0 text-ui-brand" aria-hidden />
-    </Link>
+    <section className="bg-ui-panel px-3 py-2.5" aria-labelledby="home-analysis-coins-title">
+      <div className="flex items-center justify-between gap-3">
+        <div className="min-w-0">
+          <h2 id="home-analysis-coins-title" className="text-xs font-black text-ui-text">내 분석 코인</h2>
+          <p className="mt-0.5 text-[10px] font-semibold text-ui-muted">{isPaid ? "Coin Pro · 최대 5개를 눌러 비교" : "Basic · 1개, 이 기기에서 하루 1회 변경"}</p>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <span className="text-[10px] font-black text-ui-subtle">{coins.length}개</span>
+          <button
+            ref={settingsButtonRef}
+            type="button"
+            onClick={onOpenSettings}
+            className="grid h-11 w-11 place-items-center rounded-ui-sm bg-ui-inset text-ui-muted transition hover:text-ui-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-brand"
+            aria-label="홈 분석 코인 설정"
+            aria-expanded={settingsOpen}
+            aria-controls="home-interest-settings-dialog"
+            title="관심코인 설정"
+          >
+            <Settings2 size={16} aria-hidden />
+          </button>
+        </div>
+      </div>
+      <div className="mt-2 flex gap-1 overflow-x-auto pb-0.5" role="tablist" aria-label="홈 분석 코인 선택">
+        {coins.map((coin, index) => {
+          const active = sameHomeCoin(coin, activeCoin);
+          return (
+            <button
+              ref={(node) => { tabRefs.current[index] = node; }}
+              key={`${coin.exchangeId}:${coin.symbol}`}
+              id={homeCoinTabId(coin)}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              aria-controls="home-analysis-panel"
+              aria-label={`${coin.base}/${coin.quote} · ${coin.exchangeLabel}`}
+              tabIndex={active ? 0 : -1}
+              onClick={() => onSelect(coin)}
+              onKeyDown={(event) => handleTabKeyDown(event, index)}
+              className="group inline-flex min-h-11 shrink-0 items-center rounded-ui-sm text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-brand"
+            >
+              <span className={`inline-flex h-9 items-center rounded-ui-sm px-3 text-xs font-black transition ${active ? "bg-ui-brand text-white" : "bg-ui-inset text-ui-muted group-hover:text-ui-text"}`}>
+                {coin.base}/{coin.quote}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+    </section>
   );
 }
 
@@ -209,46 +217,55 @@ function HomeEvidenceSummary({ snapshot }: { snapshot: PerpetualDecisionSnapshot
   if (!evidence) {
     return <p className="mt-3 bg-ui-inset/55 px-3 py-3 text-xs leading-5 text-ui-muted">이전 분석이라 쉬운 근거 카드가 없습니다. 다음 자동 분석부터 표시됩니다.</p>;
   }
-  const cards = [
-    { label: beginnerTerm("msb"), value: plainDirection(evidence.structure), detail: evidence.events?.msb ? `${formatPrice(evidence.events.msb.level)}에서 최근 추세 확인` : "최근 중요한 고점·저점을 넘은 방향" },
-    { label: beginnerTerm("choch"), value: plainDirection(evidence.transition), detail: evidence.events?.choch ? `${formatPrice(evidence.events.choch.level)}에서 전환 신호` : "기존 흐름이 바뀌기 시작한 방향" },
-    { label: "몰린 포지션", value: evidence.pressure ? pressureDirectionLabel(evidence.pressure.dominantSide) : "확인 중", detail: "반대 움직임 때 강제 청산이 커질 수 있는 쪽" },
-    { label: "큰 금액 체결", value: evidence.flow ? flowDirectionLabel(evidence.flow.dominantSide) : "확인 중", detail: "최근 큰 금액 매수와 매도 중 더 강한 쪽" }
+  const context = evidence.context ?? [];
+  const groups = [
+    { label: "큰 흐름", detail: "1일·4시간", timeframes: ["1d", "4h"] as const },
+    { label: "현재 방향", detail: "1시간·15분", timeframes: ["1h", "15m"] as const },
+    { label: "단기 반응", detail: "5분·1분", timeframes: ["5m", "1m"] as const }
   ];
   return (
     <section className="mt-3 border-t border-ui-line pt-3" aria-labelledby="home-evidence-title">
-      <h2 id="home-evidence-title" className="text-sm font-black text-ui-text">왜 이렇게 보나요?</h2>
-      <p className="mt-0.5 text-[11px] leading-5 text-ui-muted">결론에 사용한 네 가지 근거를 숨기지 않고 보여드립니다.</p>
-      <div className="mt-2 grid grid-cols-2 gap-1.5">
-        {cards.map((card) => (
-          <article key={card.label} className="min-w-0 bg-ui-inset/55 px-2.5 py-2.5">
-            <p className="text-[10px] font-black leading-4 text-ui-subtle [word-break:keep-all]">{card.label}</p>
-            <p className="mt-1 text-xs font-black leading-5 text-ui-text [word-break:keep-all]">{card.value}</p>
-            <p className="mt-0.5 text-[10px] leading-4 text-ui-muted [word-break:keep-all]">{card.detail}</p>
-          </article>
-        ))}
+      <h2 id="home-evidence-title" className="text-sm font-black text-ui-text">근거</h2>
+      <div className="mt-2 grid gap-1.5">
+        {groups.map((group) => {
+          const items = group.timeframes.map((timeframe) => context.find((entry) => entry.timeframe === timeframe));
+          const signals = items.map((item) => resolveHomeTimeframeSignal({
+            trend: item?.trend ?? "unknown",
+            continuation: item?.continuation ?? "unknown",
+            warning: item?.warning ?? "unknown",
+            known: item?.known ?? false
+          }));
+          const groupState = homeTimeframeGroupLabel(signals);
+          return (
+            <article key={group.label} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 bg-ui-inset/55 px-2.5 py-2.5">
+              <div className="min-w-0">
+                <p className="text-xs font-black text-ui-text">{group.label}</p>
+                <p className="mt-0.5 text-[11px] font-semibold leading-4 text-ui-muted">{group.detail} · {groupState}</p>
+              </div>
+              <div className="grid grid-cols-2 gap-1" aria-label={`${group.label} 시간대별 방향`}>
+                {group.timeframes.map((timeframe, index) => (
+                  <p key={timeframe} className="min-w-[5.75rem] bg-ui-panel/70 px-1.5 py-1.5 text-center text-[11px] font-semibold text-ui-muted">
+                    <span className="block font-black text-ui-subtle">{items[index]?.label ?? timeframe}</span>
+                    <HomeQualifiedTimeframeDirection
+                      trend={items[index]?.trend ?? "unknown"}
+                      continuation={items[index]?.continuation ?? "unknown"}
+                      warning={items[index]?.warning ?? "unknown"}
+                      known={items[index]?.known ?? false}
+                      observedAt={items[index]?.observedAt}
+                    />
+                  </p>
+                ))}
+              </div>
+            </article>
+          );
+        })}
       </div>
-      {evidence.context?.length ? (
-        <div className="mt-2 grid grid-cols-3 gap-1" aria-label="시간대별 흐름">
-          {evidence.context.map((item) => (
-            <p key={item.timeframe} className="bg-ui-inset/40 px-2 py-1.5 text-center text-[10px] font-semibold text-ui-muted">
-              <span className="block font-black text-ui-text">{item.label}</span>{plainDirection(item.structure)}
-            </p>
-          ))}
-        </div>
-      ) : null}
-      <p className="mt-2 bg-ui-brand/8 px-2.5 py-2 text-[11px] font-semibold leading-5 text-ui-muted">
-        <span className="font-black text-ui-text">지난 분석 이후</span> · {evidence.previousChange
-          ? `이전에는 ${decisionStateLabel(evidence.previousChange.from)}, 지금은 ${decisionStateLabel(evidence.previousChange.to)}입니다.`
-          : "바로 전 분석과 비교해 큰 방향 변화는 없습니다."}
-      </p>
     </section>
   );
 }
 
-function HomeDecisionHero({ newsImpactEnabled }: { newsImpactEnabled: boolean }) {
+function HomeDecisionHero({ asset }: { asset: PerpetualAsset }) {
   const { session } = useSupabaseAuth();
-  const [asset, setAsset] = useState<PerpetualAsset>("btc");
   const [state, setState] = useState<LoadState>({ status: "loading", snapshot: null, capabilities: null });
   const [livePrice, setLivePrice] = useState<number | null>(null);
   const [liveChange, setLiveChange] = useState<number | null>(null);
@@ -291,19 +308,17 @@ function HomeDecisionHero({ newsImpactEnabled }: { newsImpactEnabled: boolean })
     }
   }, []);
 
-  const selectAsset = useCallback((nextAsset: PerpetualAsset) => {
-    if (nextAsset === asset) return;
-    requestGeneration.current += 1;
-    abortRef.current?.abort();
-    setState({ status: "loading", snapshot: null, capabilities: null });
-    setLivePrice(null);
-    setLiveChange(null);
-    setAsset(nextAsset);
-  }, [asset]);
+  const refreshFromPull = useCallback(async () => {
+    const nextSnapshot = await load(asset, true);
+    if (!nextSnapshot) throw new Error("선물 시장 분석을 새로고침하지 못했습니다.");
+  }, [asset, load]);
+  usePullToRefreshRegistration(refreshFromPull);
 
   useEffect(() => {
     let cancelled = false;
     let timer: number | undefined;
+    setLivePrice(null);
+    setLiveChange(null);
     async function refresh(silent: boolean) {
       const nextSnapshot = await load(asset, silent);
       if (cancelled) return;
@@ -339,10 +354,10 @@ function HomeDecisionHero({ newsImpactEnabled }: { newsImpactEnabled: boolean })
   useEffect(() => {
     if (!snapshot) return;
     let cancelled = false;
-    async function tick() {
+    async function tick(signal: AbortSignal) {
       try {
         const params = new URLSearchParams({ exchange: "binance", symbol: assetCopy[asset].symbol });
-        const response = await fetch(`/api/crypto-home-ticker?${params.toString()}`, { cache: "no-store" });
+        const response = await fetch(`/api/crypto-home-ticker?${params.toString()}`, { cache: "no-store", signal });
         const payload = (await response.json()) as { ticker?: CryptoHomeTicker };
         if (!cancelled && response.ok && payload.ticker?.price) {
           setLivePrice(payload.ticker.price);
@@ -353,32 +368,24 @@ function HomeDecisionHero({ newsImpactEnabled }: { newsImpactEnabled: boolean })
       }
     }
     setLivePrice(snapshot.price);
-    void tick();
-    const timer = window.setInterval(tick, 5_000);
+    const stopPolling = startVisiblePolling(tick);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      stopPolling();
     };
   }, [asset, snapshot]);
 
   if (!snapshot && state.status === "loading") {
     return (
-      <section className="bg-ui-panel px-3 py-4 sm:px-4" aria-busy="true" aria-label="BTC와 ETH 선물 시장 분석을 불러오는 중">
-        <div className="flex items-center justify-between gap-3">
-          <div className="flex gap-1 rounded-ui-sm bg-ui-inset p-1" aria-hidden>
-            <span className="min-w-12 rounded-ui-sm bg-ui-brand/70 px-3 py-2 text-center text-xs font-black text-white">BTC</span>
-            <span className="min-w-12 px-3 py-2 text-center text-xs font-black text-ui-subtle">ETH</span>
-          </div>
-          <span className="inline-flex items-center gap-1 text-xs font-black text-ui-brand"><Loader2 className="animate-spin" size={14} aria-hidden /> 분석 중</span>
-        </div>
-        <p className="mt-4 text-[10px] font-bold uppercase tracking-[0.12em] text-ui-subtle">바이낸스 만기 없는 선물 · 15분 흐름 기준</p>
-        <div className="mt-2 h-7 w-4/5 animate-pulse bg-ui-inset" />
+      <section className="bg-ui-panel px-3 py-4 sm:px-4" aria-busy="true" aria-label={`${assetCopy[asset].label} 선물 시장 분석을 불러오는 중`}>
+        <p className="inline-flex items-center gap-1 text-xs font-black text-ui-brand"><Loader2 className="animate-spin" size={14} aria-hidden /> {assetCopy[asset].label} 분석 중</p>
+        <div className="mt-4 h-7 w-4/5 animate-pulse bg-ui-inset" />
         <div className="mt-2 h-7 w-3/5 animate-pulse bg-ui-inset" />
         <div className="mt-4 grid grid-cols-2 gap-2">
-          <div className="min-h-20 animate-pulse bg-ui-risk/10 px-3 py-3 text-[11px] font-bold text-ui-risk">가장 큰 위험 확인 중</div>
-          <div className="min-h-20 animate-pulse bg-ui-brand/8 px-3 py-3 text-[11px] font-bold text-ui-brand">확인할 가격 계산 중</div>
+          <div className="min-h-20 animate-pulse bg-ui-risk/10 px-3 py-3 text-[11px] font-bold text-ui-risk">지금 주의할 점 확인 중</div>
+          <div className="min-h-20 animate-pulse bg-ui-brand/8 px-3 py-3 text-[11px] font-bold text-ui-brand">다음에 확인할 것 계산 중</div>
         </div>
-        <p className="mt-3 text-xs leading-5 text-ui-muted">차트 흐름, 몰린 포지션, 큰 금액 체결을 같은 시각으로 맞추고 있습니다.</p>
+        <p className="mt-3 text-xs leading-5 text-ui-muted">현재 가격과 방향 판단 근거를 같은 시각으로 맞추고 있습니다.</p>
       </section>
     );
   }
@@ -400,44 +407,29 @@ function HomeDecisionHero({ newsImpactEnabled }: { newsImpactEnabled: boolean })
     : snapshot;
   const displayQuality: SnapshotQuality = displaySnapshot.quality;
   const quality = qualityCopy(displayQuality);
-  const decision = stateCopy(displaySnapshot.summary.state);
-  const capabilities = state.capabilities;
-  const detailHref = `/crypto/perpetual?asset=${asset}&timeframe=15m&snapshot=${encodeURIComponent(displaySnapshot.id)}&source=home${journeyId ? `&attribution=${encodeURIComponent(journeyId)}` : ""}`;
-
+  const degradedSources = Object.entries(displaySnapshot.sourceStatus).filter(([, source]) => source.status !== "ready");
+  const detailHref = homePerpetualHref(asset, displaySnapshot.id, journeyId);
+  const conditionOutcome = monitorConditionOutcomeCopy(displaySnapshot.summary.primaryCondition);
+  const alertCopy = monitorAlertCopy(displaySnapshot.summary.primaryCondition);
+  const showConditionNote = displaySnapshot.summary.primaryCondition.kind === "price_cross_above" ||
+    displaySnapshot.summary.primaryCondition.kind === "price_cross_below";
   return (
     <section className="bg-ui-panel px-3 py-3 sm:px-4 sm:py-4" aria-labelledby="home-decision-title">
-      <div className="flex items-center justify-between gap-2">
-        <div className="grid grid-cols-2 gap-1 rounded-ui-sm bg-ui-inset p-1" role="group" aria-label="선물 판단 자산">
-          {(["btc", "eth"] as const).map((item) => (
-            <button
-              key={item}
-              type="button"
-              onClick={() => selectAsset(item)}
-              aria-pressed={asset === item}
-              className={`min-h-9 rounded-ui-sm px-4 text-xs font-black transition ${asset === item ? "bg-ui-brand text-white" : "text-ui-muted hover:text-ui-text"}`}
-            >
-              {assetCopy[item].label}
-            </button>
-          ))}
-        </div>
+      {displayQuality !== "ready" ? <div className="flex items-center justify-end gap-2">
         <div className="flex min-w-0 flex-wrap justify-end gap-1">
-          <StatusPill tone={quality.tone} icon={quality.tone === "long" ? ShieldCheck : Database} className="min-h-7 text-[10px]">
+          <StatusPill tone={quality.tone} icon={Database} className="min-h-7 text-[10px]">
             {quality.label}
           </StatusPill>
-          <StatusPill tone={decision.tone} icon={Activity} className="min-h-7 text-[10px]">
-            {decision.label}
-          </StatusPill>
         </div>
-      </div>
+      </div> : null}
 
-      <div className="mt-2 flex items-end justify-between gap-3">
+      <div className={`${displayQuality !== "ready" ? "mt-2" : ""} flex flex-col items-start gap-2 sm:flex-row sm:items-end sm:justify-between sm:gap-3`}>
         <div className="min-w-0">
-          <p className="text-[10px] font-bold uppercase tracking-[0.12em] text-ui-subtle">바이낸스 만기 없는 선물 · 15분 흐름 기준</p>
-          <h1 id="home-decision-title" className="mt-1 text-[1.35rem] font-black leading-7 tracking-tight text-ui-text [word-break:keep-all]">
-            {displaySnapshot.summary.headline}
+          <h1 id="home-decision-title" className="text-[1.35rem] font-black leading-7 tracking-tight text-ui-text [word-break:keep-all]">
+            {plainDecisionText(displaySnapshot.summary.headline)}
           </h1>
         </div>
-        <div className="shrink-0 text-right">
+        <div className="shrink-0 text-left sm:text-right">
           <p className="text-xl font-black tabular-nums text-ui-text">{formatPrice(livePrice ?? displaySnapshot.price)}</p>
           <p className={`mt-0.5 text-[10px] font-black tabular-nums ${liveChange === null ? "text-ui-subtle" : liveChange > 0 ? "text-ui-long" : liveChange < 0 ? "text-ui-short" : "text-ui-muted"}`}>{formatChange(liveChange)}</p>
           <p className="mt-0.5 inline-flex items-center gap-1 text-[10px] font-semibold text-ui-subtle">
@@ -449,126 +441,148 @@ function HomeDecisionHero({ newsImpactEnabled }: { newsImpactEnabled: boolean })
       <div className="mt-2 grid gap-2 sm:grid-cols-2">
         <div className="bg-ui-risk/10 px-3 py-2.5">
           <p className="inline-flex items-center gap-1 text-[10px] font-black uppercase tracking-[0.1em] text-ui-risk">
-            <AlertTriangle size={12} aria-hidden /> 가장 큰 위험
+            <AlertTriangle size={12} aria-hidden /> 지금 주의할 점
           </p>
-          <p className="mt-1 text-xs font-semibold leading-5 text-ui-text [word-break:keep-all]">{displaySnapshot.summary.topRisk}</p>
+          <p className="mt-1 text-xs font-semibold leading-5 text-ui-text [word-break:keep-all]">{plainDecisionText(displaySnapshot.summary.topRisk)}</p>
         </div>
         <div className="bg-ui-inset/65 px-3 py-2.5">
           <p className="text-[10px] font-black uppercase tracking-[0.1em] text-ui-brand">{monitorConditionHeading(displaySnapshot.summary.primaryCondition)}</p>
-          <p className="mt-1 text-xs font-black leading-5 text-ui-text [word-break:keep-all]">{displaySnapshot.summary.primaryCondition.label}</p>
+          <p className="mt-1 text-xs font-black leading-5 text-ui-text [word-break:keep-all]">{monitorConditionDisplayLabel(displaySnapshot.summary.primaryCondition)}</p>
+          <p className="mt-1.5 text-[10.5px] font-semibold leading-4 text-ui-muted [word-break:keep-all]">{displayQuality === "ready" ? alertCopy.trigger : conditionOutcome.met}</p>
+          <p className="mt-0.5 text-[10.5px] leading-4 text-ui-subtle [word-break:keep-all]">{conditionOutcome.unmet}</p>
+          {showConditionNote ? <p className="mt-1 text-[10.5px] leading-4 text-ui-subtle [word-break:keep-all]">{conditionOutcome.note}</p> : null}
         </div>
       </div>
-
-      <ul className="mt-2 grid gap-1 text-[11px] font-semibold leading-4 text-ui-muted sm:grid-cols-2">
-        {displaySnapshot.summary.reasons.map((reason) => <li key={reason}>· {reason}</li>)}
-      </ul>
 
       {state.status === "error" ? <p className="mt-2 text-[11px] font-semibold text-ui-risk">최신 갱신 실패 · 마지막 정상 분석을 참고용으로 보여드립니다.</p> : null}
 
       <Link
-        href={detailHref}
+        href={homePerpetualHref(asset, displaySnapshot.id, journeyId, true)}
         onClick={() => void trackProductEvent({
           eventName: "home_perpetual_opened",
           surface: "home",
           asset: displaySnapshot.asset,
           snapshotId: displaySnapshot.id,
           attributionId: journeyId ?? undefined,
-          properties: { quality: displaySnapshot.quality, source: "home" }
+          properties: { quality: displaySnapshot.quality, source: "home", intent: "monitor" }
         })}
-        className="mt-3 flex min-h-11 w-full items-center justify-center gap-2 rounded-ui-sm bg-ui-brand px-4 text-sm font-black text-white transition hover:brightness-110"
+        className="mt-3 flex min-h-11 w-full items-center justify-center gap-2 rounded-ui-sm bg-ui-brand px-4 py-2 text-center text-sm font-black leading-5 text-white transition hover:brightness-110 [word-break:keep-all]"
       >
-        전체 선물 분석과 조건 알림 보기 <ArrowRight size={16} aria-hidden />
+        {displayQuality !== "ready" ? "최신 조건 다시 확인" : alertCopy.action.replace("받기", "설정")} <ArrowRight size={16} className="shrink-0" aria-hidden />
       </Link>
-      {newsImpactEnabled ? <HomeNewsImpactStrip asset={asset} snapshotId={displaySnapshot.id} /> : null}
+      {displayQuality === "ready" ? <p className="mt-1.5 text-center text-[10.5px] leading-4 text-ui-muted [word-break:keep-all]">다음 화면에서 확인 후 저장 · 무료 1개 · 최대 5분 간격 확인<br />조건 충족 시 알림함에 1회 기록합니다. 앱 알림 연결 시 푸시도 받습니다.</p> : null}
+      <Link href={detailHref} onClick={() => void trackProductEvent({ eventName: "home_perpetual_opened", surface: "home", asset: displaySnapshot.asset, snapshotId: displaySnapshot.id, attributionId: journeyId ?? undefined, properties: { quality: displaySnapshot.quality, source: "home", intent: "analysis" } })} className="mt-1 flex min-h-10 items-center justify-center text-xs font-semibold text-ui-muted underline underline-offset-4">전체 선물 분석 보기</Link>
+
+      <div className="mt-3 bg-ui-inset/25 px-1 py-2">
+        <PerpetualDecisionChart snapshot={displaySnapshot} compact />
+        {degradedSources.length ? (
+          <div className="mt-2 grid grid-cols-3 gap-1 px-2 text-[9.5px] leading-4 text-ui-muted">
+            {degradedSources.map(([key, source]) => (
+              <p key={key} className="min-w-0"><span className="block truncate font-black text-ui-text">{sourceCopy[key as keyof typeof sourceCopy]}</span>{qualityLabel(source.status)}</p>
+            ))}
+          </div>
+        ) : null}
+      </div>
 
       <HomeEvidenceSummary snapshot={displaySnapshot} />
 
-      <div className="mt-3 bg-ui-inset/25 px-1 py-2">
-        <div className="mb-2 flex items-center justify-between gap-2 px-2">
-          <p className="text-[11px] font-black text-ui-text">15분 차트에서 직접 확인</p>
-          <span className="text-[10px] font-semibold text-ui-subtle">신호와 확인 가격 표시</span>
-        </div>
-        <PerpetualDecisionChart snapshot={displaySnapshot} compact />
-        <div className="mt-2 grid grid-cols-3 gap-1 px-2 text-[9.5px] leading-4 text-ui-muted">
-          {Object.entries(displaySnapshot.sourceStatus).map(([key, source]) => (
-            <p key={key} className="min-w-0"><span className="block truncate font-black text-ui-text">{sourceCopy[key as keyof typeof sourceCopy]}</span>{qualityLabel(source.status)}</p>
-          ))}
-        </div>
-      </div>
-
-      <p className="mt-1.5 text-center text-[10.5px] font-semibold leading-4 text-ui-muted">
-        {capabilities?.canSeeProDetail
-          ? "상세 화면에서 시간대별 신호 가격, 상세 포지션·큰 체결 수치, 고급 가격 구간과 AI 설명을 함께 확인할 수 있습니다."
-          : "Pro는 시간대별 신호가 나온 가격·시각과 상세 포지션·큰 체결 수치, AI 설명을 보여주고 중요한 조건을 최대 5분 간격으로 확인합니다."}
-      </p>
-
     </section>
   );
 }
 
-function HomeDailyActions({ newsImpactEnabled }: { newsImpactEnabled: boolean }) {
-  const { session, isLoading } = useSupabaseAuth();
-  const [monitorDetail, setMonitorDetail] = useState("조건 1개 무료 저장");
+function HomeRevenueCoreExperience({ snapshotsEnabled = true }: { snapshotsEnabled?: boolean }) {
+  const { profile, isLoading } = useSupabaseAuth();
+  const isPaid = hasMarketEntitlement(profile?.plan, "crypto");
+  const [coins, setCoins] = useState<HomeInterestCoin[]>([defaultHomeInterestCoin]);
+  const [activeCoin, setActiveCoin] = useState<HomeInterestCoin>(defaultHomeInterestCoin);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const settingsButtonRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
-    const controller = new AbortController();
-    if (isLoading) {
-      setMonitorDetail("감시 상태 확인 중");
-      return () => controller.abort();
-    }
-    if (!session?.accessToken) {
-      setMonitorDetail("로그인 후 조건 저장");
-      return () => controller.abort();
-    }
-    void (async () => {
-      try {
-        const response = await fetch(
-          "/api/crypto/perpetual/monitors?status=active",
-          await withSupabaseAuth({ cache: "no-store", signal: controller.signal })
-        );
-        const payload = (await response.json().catch(() => ({}))) as {
-          capabilities?: { runningMonitorCount?: number };
-        };
-        if (controller.signal.aborted) return;
-        const count = response.ok ? Number(payload.capabilities?.runningMonitorCount ?? 0) : 0;
-        setMonitorDetail(count > 0 ? `${count}개 감시 중` : "조건 1개 무료 저장");
-      } catch {
-        if (!controller.signal.aborted) setMonitorDetail("조건 감시 관리");
-      }
-    })();
-    return () => controller.abort();
-  }, [isLoading, session?.accessToken]);
+    if (isLoading) return;
+    const stored = readHomeInterestCoins(isPaid);
+    setCoins(stored);
+    setActiveCoin((current) => stored.find((coin) => sameHomeCoin(coin, current)) ?? stored[0] ?? defaultHomeInterestCoin);
+  }, [isLoading, isPaid]);
 
-  const actions = [
-    ...(newsImpactEnabled ? [{ href: "/crypto/news", label: "공식 뉴스", detail: "BTC·ETH 발표 반응", icon: Newspaper }] : []),
-    { href: "/crypto/alertlist", label: "조건 알림", detail: monitorDetail, icon: Bell },
-    { href: "/crypto/review", label: "판단 복기", detail: "저장한 분석", icon: BookOpen }
-  ];
-  return (
-    <section className="grid grid-cols-3 gap-1.5" aria-label="매일 쓰는 도구">
-      {actions.map(({ href, label, detail, icon: Icon }) => (
-        <Link key={href} href={href} className="min-w-0 bg-ui-panel px-2 py-2.5 text-center transition hover:bg-ui-elevated">
-          <Icon className="mx-auto text-ui-brand" size={15} aria-hidden />
-          <span className="mt-1 block text-[11px] font-black text-ui-text">{label}</span>
-          <span className="mt-0.5 block truncate text-[9.5px] text-ui-muted">{detail}</span>
-        </Link>
-      ))}
-    </section>
-  );
-}
+  useEffect(() => {
+    if (isLoading) return;
+    const syncAcrossTabs = (event: StorageEvent) => {
+      if (event.key !== homeInterestCoinsStorageKey) return;
+      const stored = readHomeInterestCoins(isPaid);
+      setCoins(stored);
+      setActiveCoin((current) => stored.find((coin) => sameHomeCoin(coin, current)) ?? stored[0] ?? defaultHomeInterestCoin);
+    };
+    window.addEventListener("storage", syncAcrossTabs);
+    return () => window.removeEventListener("storage", syncAcrossTabs);
+  }, [isLoading, isPaid]);
 
-function HomeRevenueCoreExperience({ newsImpactEnabled }: { newsImpactEnabled: boolean }) {
+  const saveCoins = useCallback((nextCoins: HomeInterestCoin[]) => {
+    const stored = writeHomeInterestCoins(nextCoins, isPaid);
+    setCoins(stored);
+    setActiveCoin((current) => stored.find((coin) => sameHomeCoin(coin, current)) ?? stored[0] ?? defaultHomeInterestCoin);
+    setSettingsOpen(false);
+  }, [isPaid]);
+
+  if (isLoading) {
+    return (
+      <div className="flex flex-col gap-2 pt-1">
+        <MacroTicker compact market="crypto" homePriorityAware />
+        <section className="bg-ui-panel px-3 py-4" aria-busy="true">
+          <p className="inline-flex items-center gap-2 text-xs font-black text-ui-brand"><Loader2 size={14} className="animate-spin" aria-hidden /> 내 분석 코인 확인 중</p>
+          <div className="mt-3 h-10 animate-pulse bg-ui-inset" />
+        </section>
+      </div>
+    );
+  }
+
+  const canonicalAsset = snapshotsEnabled ? canonicalAssetForHomeCoin(activeCoin) : null;
   return (
     <div className="flex flex-col gap-2 pt-1">
       <MacroTicker compact market="crypto" homePriorityAware />
-      <HomeDecisionHero newsImpactEnabled={newsImpactEnabled} />
-      <HomeDailyActions newsImpactEnabled={newsImpactEnabled} />
-      <HomeMarketWatch />
+      {snapshotsEnabled ? <DecisionWorkspace compact /> : null}
+      <HomeInterestTabs
+        coins={coins}
+        activeCoin={activeCoin}
+        isPaid={isPaid}
+        onSelect={setActiveCoin}
+        onOpenSettings={() => setSettingsOpen(true)}
+        settingsOpen={settingsOpen}
+        settingsButtonRef={settingsButtonRef}
+      />
+      <div
+        id="home-analysis-panel"
+        role="tabpanel"
+        aria-labelledby={homeCoinTabId(activeCoin)}
+        tabIndex={0}
+        className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-brand"
+      >
+        {canonicalAsset
+          ? <HomeDecisionHero key={canonicalAsset} asset={canonicalAsset} />
+          : <HomeInterestAnalysisSummary key={`${activeCoin.exchangeId}:${activeCoin.symbol}`} coin={activeCoin} />}
+      </div>
+      {settingsOpen ? (
+        <HomeInterestCoinSettingsDialog
+          coins={coins}
+          isPaid={isPaid}
+          onSave={saveCoins}
+          onClose={() => setSettingsOpen(false)}
+          returnFocusRef={settingsButtonRef}
+        />
+      ) : null}
     </div>
   );
 }
 
-function ShadowHomeCanaryGate({ newsImpactEnabled }: { newsImpactEnabled: boolean }) {
+function LegacyHomeExperience() {
+  const { profile, isLoading } = useSupabaseAuth();
+  if (isLoading || !hasMarketEntitlement(profile?.plan, "crypto")) {
+    return <HomeRevenueCoreExperience snapshotsEnabled={false} />;
+  }
+  return <><MacroTicker compact market="crypto" homePriorityAware /><CoinRadarHomePanel /></>;
+}
+
+function ShadowHomeCanaryGate() {
   const { session, isLoading } = useSupabaseAuth();
   const [enabled, setEnabled] = useState(false);
 
@@ -593,16 +607,20 @@ function ShadowHomeCanaryGate({ newsImpactEnabled }: { newsImpactEnabled: boolea
     return () => controller.abort();
   }, [isLoading, session?.accessToken]);
 
-  if (enabled) return <HomeRevenueCoreExperience newsImpactEnabled={newsImpactEnabled} />;
-  return <><SnapshotShadowProbe /><MacroTicker compact /><CoinRadarHomePanel /></>;
+  if (enabled) return <HomeRevenueCoreExperience />;
+  return <><SnapshotShadowProbe /><LegacyHomeExperience /></>;
 }
 
-export function HomePerpetualDecisionFlow({ mode, newsImpactEnabled = false }: { mode: PerpetualRevenueCoreMode; newsImpactEnabled?: boolean }) {
-  if (mode === "off") {
-    return <><MacroTicker compact /><CoinRadarHomePanel /></>;
-  }
-  if (mode === "shadow") {
-    return <ShadowHomeCanaryGate newsImpactEnabled={newsImpactEnabled} />;
-  }
-  return <HomeRevenueCoreExperience newsImpactEnabled={newsImpactEnabled} />;
+export function HomePerpetualDecisionFlow({ mode }: { mode: PerpetualRevenueCoreMode }) {
+  return (
+    <PullToRefresh>
+      {mode === "off" ? (
+        <LegacyHomeExperience />
+      ) : mode === "shadow" ? (
+        <ShadowHomeCanaryGate />
+      ) : (
+        <HomeRevenueCoreExperience />
+      )}
+    </PullToRefresh>
+  );
 }

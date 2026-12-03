@@ -1,4 +1,8 @@
-import type { PerpetualAsset, PerpetualDecisionSnapshot } from "@/lib/perpetualDecisionSnapshot";
+import {
+  perpetualDecisionStateConditionVersion,
+  type PerpetualAsset,
+  type PerpetualDecisionSnapshot
+} from "./perpetualDecisionSnapshot";
 
 const SNAPSHOT_REFRESH_MAX_DELAY_MS = 60_000;
 const SNAPSHOT_REFRESH_RETRY_DELAY_MS = 15_000;
@@ -62,15 +66,18 @@ export function buildStalePerpetualDecisionFallback(snapshot: PerpetualDecisionS
         "캔들·청산 압력·대형 체결이 다시 정상화된 뒤 조건을 확인합니다."
       ],
       primaryCondition: {
-        id: `${snapshot.engineVersion}:${snapshot.asset}:15m:primary:decision_state_change:stale`,
+        id: `${perpetualDecisionStateConditionVersion}:${snapshot.asset}:15m:primary:decision_state_change:risk`,
         kind: "decision_state_change",
         role: "primary",
         timeframe: "15m",
-        label: "필수 데이터가 다시 정상화됐는지 확인",
+        label: "확정봉·포지션 쏠림·큰 금액 체결의 최신 갱신을 먼저 확인합니다. 이전 방향은 참고용이며 정상화된 데이터로 다시 비교합니다.",
         threshold: null,
         baselineState: "risk",
         expiresAt: snapshot.expiresAt
-      }
+      },
+      ...(snapshot.summary.analysisConsensus
+        ? { analysisConsensus: snapshot.summary.analysisConsensus }
+        : {})
     },
     sourceStatus: {
       candles: { ...snapshot.sourceStatus.candles, status: "stale", detail: "최신 갱신 실패로 마지막 정상 판단을 맥락용으로만 표시합니다." },

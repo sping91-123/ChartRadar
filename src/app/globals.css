@@ -67,6 +67,8 @@ body {
     sans-serif;
 }
 
+#__next { height: 100%; }
+
 .app-shell {
   position: relative;
   isolation: isolate;

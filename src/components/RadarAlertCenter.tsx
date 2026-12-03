@@ -1,6 +1,7 @@
 "use client";
 // 사용자가 받을 레이더 알림 조건을 설정하고 Pro 가치를 확인하는 패널입니다.
 import { useEffect, useMemo, useState } from "react";
+import { BrowserConditionNotifications } from "@/components/BrowserConditionNotifications";
 import { BellRing, CheckCircle2, Clock3, Crown, Loader2, Newspaper, Radar, ShieldCheck } from "lucide-react";
 import { ActionButton, AppSurface, DataRow, MetricRow, PanelCard, SectionHeader, StatusPill } from "@/components/ui/DesignPrimitives";
 import {
@@ -393,7 +394,7 @@ function RuleCard({
   );
 }
 
-export function RadarAlertCenter({ compact = false, market = "crypto", newsImpactEnabled = false }: { compact?: boolean; market?: AlertMarket; newsImpactEnabled?: boolean }) {
+export function RadarAlertCenter({ deviceOnly = false, compact = false, market = "crypto", newsImpactEnabled = false }: { deviceOnly?: boolean; compact?: boolean; market?: AlertMarket; newsImpactEnabled?: boolean }) {
   const { session, user, profile, isLoading: isAuthLoading } = useSupabaseAuth();
   const isPaid = hasMarketEntitlement(profile?.plan, market);
   const copy = alertMarketCopy[market];
@@ -405,7 +406,11 @@ export function RadarAlertCenter({ compact = false, market = "crypto", newsImpac
   const [setupMatches, setSetupMatches] = useState<SetupAlertMatch[]>([]);
   const [monitorStatus, setMonitorStatus] = useState<SetupAlertMonitorStatus | null>(null);
   const [permission, setPermission] = useState<PermissionState>("default");
-  const [appPushState, setAppPushState] = useState<AppPushDeviceState>(() => readAppPushState());
+  // Native device storage is available only after hydration; keep the first render identical to the server.
+  const [appPushState, setAppPushState] = useState<AppPushDeviceState>({
+    supported: false, platform: "web", permission: "unsupported", token: null, markets: [], synced: false,
+    registrationStage: "idle", lastFailureStage: null, updatedAt: null, lastError: null, lastNotificationTitle: null
+  });
   const [isRequesting, setIsRequesting] = useState(false);
   const [activeTestKind, setActiveTestKind] = useState<PushTestKind | null>(null);
   const [isDisablingPush, setIsDisablingPush] = useState(false);
@@ -530,9 +535,9 @@ export function RadarAlertCenter({ compact = false, market = "crypto", newsImpac
   }
 
   useEffect(() => {
-    if (!appPushState.supported || !appPushState.token || !hasLoadedStoredRules || rulesMarket !== market) return;
+    if (deviceOnly || !appPushState.supported || !appPushState.token || !hasLoadedStoredRules || rulesMarket !== market) return;
     void syncAndroidAppPushPreferences({ market, ruleIds: displayEnabledRuleIds, presets: setupPresets }).then(setAppPushState);
-  }, [appPushState.supported, appPushState.token, displayEnabledRuleIds, hasLoadedStoredRules, market, rulesMarket, setupPresets]);
+  }, [deviceOnly, appPushState.supported, appPushState.token, displayEnabledRuleIds, hasLoadedStoredRules, market, rulesMarket, setupPresets]);
 
   function toggleRule(ruleId: RadarAlertRuleId) {
     const rule = scopedRules.find((item) => item.id === ruleId);
@@ -569,10 +574,10 @@ export function RadarAlertCenter({ compact = false, market = "crypto", newsImpac
     setTestResult(null);
     try {
       if (isAndroidAppPush) {
-        const next = await registerAndroidAppPush({ market, ruleIds: displayEnabledRuleIds, presets: readSetupAlertPresets(market) });
+        const next = await registerAndroidAppPush(deviceOnly ? {market,ruleIds:[],preserveRuleIds:true,allEventMarkets:true} : { market, ruleIds: displayEnabledRuleIds, presets: readSetupAlertPresets(market) });
         setAppPushState(next);
         if (next.registrationStage === "enabled" && next.synced) {
-          setToast("앱 푸시 알림이 켜졌습니다. 저장한 조건과 알림 규칙이 연결되었습니다.");
+          setToast(deviceOnly ? "이 기기에서 코인과 주식 사건 알림을 받을 수 있습니다." : "앱 푸시 알림이 켜졌습니다. 저장한 조건과 알림 규칙이 연결되었습니다.");
         } else {
           setToast(next.lastError ?? "앱 푸시 연결이 완료되지 않았습니다. 앱을 다시 실행하거나 알림 권한을 확인해 주세요.");
         }
@@ -595,7 +600,7 @@ export function RadarAlertCenter({ compact = false, market = "crypto", newsImpac
       recordUsageEvent(alertUsageBucketId);
       setPermission(result as PermissionState);
       if (result === "granted") {
-        new Notification("Chart Radar 브라우저 알림 테스트", {
+        new Notification("차트 레이더 브라우저 알림 테스트", {
           body: isGlobal
             ? "현재 열린 브라우저에서 글로벌 감시 조건을 포그라운드 알림으로 확인합니다."
             : "현재 열린 브라우저에서 레이더 감시 조건을 포그라운드 알림으로 확인합니다.",
@@ -650,13 +655,9 @@ export function RadarAlertCenter({ compact = false, market = "crypto", newsImpac
 
     setActiveTestKind(kind);
     try {
-      const result = (await sendAndroidAppPushTest(kind)) as { logged?: boolean };
+      await sendAndroidAppPushTest(kind);
       const message = getPushTestMessage(kind);
-      setTestResult(
-        result.logged === false
-          ? `${message.label}을 보냈습니다. 수신 여부를 휴대폰 알림 영역에서 확인해 주세요.`
-          : `${message.label}을 보냈습니다. 휴대폰 알림 영역에서 수신 여부를 확인해 주세요.`
-      );
+      setTestResult(`${message.label} 발송을 요청했습니다. 휴대폰 알림창에서 알림을 눌러 확인해 주세요. 발송 성공과 기기 수신은 별도로 확인합니다.`);
     } catch (error) {
       setTestResult(error instanceof Error ? error.message : "테스트 알림 발송에 실패했습니다.");
     } finally {
@@ -712,6 +713,17 @@ export function RadarAlertCenter({ compact = false, market = "crypto", newsImpac
     window.dispatchEvent(new CustomEvent(REQUEST_SETUP_ALERT_CHECK_EVENT, { detail: { market } }));
   }
 
+  if (deviceOnly) return <section className="space-y-2 rounded-lg border border-ui-line p-3 text-sm">
+    <h2 className="font-semibold">이 기기의 사건 푸시</h2>
+    {isAndroidAppPush ? <>
+      <p>{appPushConnectionLabel(appPushState)} · {permissionSummaryLabel(permission, appPushState, true)}</p>
+      <ActionButton tone="primary" onClick={requestNotificationPermission} disabled={isAuthLoading || isAppPushConnecting || isDisablingPush}>
+        {appPushState.synced && ["crypto","stocks"].every(m=>appPushState.markets.some(value=>value===m)) ? "기기 연결 다시 확인" : "이 기기에 사건 알림 연결"}</ActionButton>
+      {appPushState.token && <ActionButton tone="secondary" onClick={requestDisablePush} disabled={isAppPushConnecting || isDisablingPush}>이 기기의 앱 푸시 끄기</ActionButton>}
+      {toast && <p role="status">{toast}</p>}
+    </> : <p className="text-ui-muted">Android 앱에서 이 기기의 사건 푸시를 연결할 수 있습니다.</p>}
+  </section>;
+
   return (
     <AppSurface variant="flat" padding="lg" className="space-y-6">
       <SectionHeader
@@ -728,6 +740,7 @@ export function RadarAlertCenter({ compact = false, market = "crypto", newsImpac
         }
       />
 
+      {market === "crypto" ? <p className="text-xs leading-5 text-ui-muted">이 기기의 급등·급락 알림 선택: <strong className="text-ui-text">{displayEnabledRuleIds.includes("rapid-price-move") ? "켜짐" : "꺼짐"}</strong>{!displayEnabledRuleIds.includes("rapid-price-move") ? " · 아래 BTC·ETH 급등·급락 항목에서 켤 수 있습니다." : " · 앱 푸시 연결 상태도 함께 확인해 주세요."}</p> : null}
       {!isPaid ? (
         <AppSurface tone="inset" variant="flat" padding="none" className="border-y border-ui-line py-3">
           <div className="flex min-w-0 flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -748,7 +761,7 @@ export function RadarAlertCenter({ compact = false, market = "crypto", newsImpac
         </AppSurface>
       ) : null}
 
-      <PanelCard variant="flat" padding="none" className="border-t border-ui-line py-5">
+      {isAndroidAppPush || isGlobal ? <PanelCard variant="flat" padding="none" className="border-t border-ui-line py-5">
         <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
@@ -790,6 +803,16 @@ export function RadarAlertCenter({ compact = false, market = "crypto", newsImpac
           </div>
         </div>
 
+        {isAndroidAppPush ? (
+          <div className="mt-4 border-y border-ui-line py-3">
+            <ActionButton tone="secondary" onClick={() => void requestTestPush("default")} disabled={!canSendAppPushTest || Boolean(activeTestKind)} className="w-full sm:w-auto">
+              {activeTestKind === "default" ? <Loader2 size={16} className="animate-spin" aria-hidden /> : <BellRing size={16} aria-hidden />} 이 휴대폰으로 수신 확인
+            </ActionButton>
+            <p className="mt-2 text-xs leading-5 text-ui-muted">이 계정에 연결된 현재 휴대폰으로 테스트 알림 1건을 보냅니다. 실제 시장 조건 알림과 구분됩니다.</p>
+            <p className="mt-1 text-xs text-ui-muted">{appPushState.lastReceiptAt ? `이 기기에서 알림 수신 또는 열기 확인: ${formatAppPushUpdatedAt(appPushState.lastReceiptAt)}` : "이 기기에서 알림 수신은 아직 확인되지 않았습니다."}</p>
+            {testResult ? <p role="status" className="mt-2 text-xs leading-5 text-ui-brand">{testResult}</p> : null}
+          </div>
+        ) : null}
         <div className="mt-4">
           <DataRow className={alertRowClassName} label="앱 푸시 연결" value={<StatusPill tone={isAndroidAppPush ? appPushConnectionTone(appPushState) : "info"}>{isAndroidAppPush ? appPushConnectionLabel(appPushState) : "앱에서 사용 가능"}</StatusPill>} />
           <DataRow className={alertRowClassName} label="알림 권한" value={<StatusPill tone={permissionTone(permission, appPushState, isAndroidAppPush)}>{permissionSummaryLabel(permission, appPushState, isAndroidAppPush)}</StatusPill>} />
@@ -831,6 +854,8 @@ export function RadarAlertCenter({ compact = false, market = "crypto", newsImpac
           </AppSurface>
         ) : null}
       </PanelCard>
+
+      : <BrowserConditionNotifications />}
 
       {toast ? (
         <AppSurface as="p" tone="inset" padding="sm" className="text-xs leading-5 text-ui-brand shadow-none">

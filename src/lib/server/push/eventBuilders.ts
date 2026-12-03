@@ -78,7 +78,7 @@ function setupEvidenceLabels(setup: ScoutSetup) {
 
 function setupMarketScoutTitle(setup: ScoutSetup, market: SetupAlertMarket) {
   if (market === "stocks") return "글로벌 레이더 후보";
-  return isCryptoMajor(setup.symbol) ? `${compactSymbol(setup.symbol)} 레이더 후보` : "알트 레이더 후보";
+  return `${compactSymbol(setup.symbol)} ${setup.timeframe} ${setup.plan.side === "long" ? "상방" : "하방"} 후보`;
 }
 
 function setupMarketScoutBody(setup: ScoutSetup, market: SetupAlertMarket) {
@@ -86,10 +86,9 @@ function setupMarketScoutBody(setup: ScoutSetup, market: SetupAlertMarket) {
   if (market === "stocks") {
     return `${stockSignalLabel(setup.symbol)}가 글로벌 후보에 잡혔습니다. 앱에서 점수와 근거를 확인해 주세요.`;
   }
-  if (isCryptoMajor(setup.symbol)) {
-    return `${symbol}가 레이더 후보에 잡혔습니다. 점수와 조건을 확인해 주세요.`;
-  }
-  return `${symbol}가 시장 스캔 후보에 잡혔습니다. 앱에서 근거를 확인해 주세요.`;
+  const evidence = setupEvidenceLabels(setup).map((label) => ({ 거래량: "거래량 증가", 변동성: "변동성 확대", 구조: "가격 구조" })[label] ?? label);
+  const reason = evidence.length ? `${evidence.join("·")} 근거가 겹쳤습니다.` : `${symbol}의 후보 점수 기준이 충족됐습니다.`;
+  return `${reason} 다음 ${setup.timeframe} 봉에서 ${setup.plan.side === "long" ? "상승" : "하락"} 구조 유지 여부를 확인하세요.`;
 }
 
 export function setupToEvent(
@@ -103,6 +102,7 @@ export function setupToEvent(
   const isGlobalMomentum = market === "stocks" && ruleId === "stock-momentum";
   const evidenceLabels = setupEvidenceLabels(setup);
   const alertKind = market === "stocks" ? stockSetupAlertKind(setup.symbol) : "market_scout";
+  const active = asArray(setup.analysis?.timeframeAnalyses).find((analysis) => analysis.timeframe === setup.timeframe);
   return {
     market,
     ruleId,
@@ -110,6 +110,36 @@ export function setupToEvent(
     eventKey: `${prefix}:${market}:${setup.symbol}:${setup.timeframe}:${side}:${eventBucket(15)}`,
     title: setupMarketScoutTitle(setup, market),
     body: setupMarketScoutBody(setup, market),
+    auditEvidence: {
+      version: 1,
+      capturedAt: new Date().toISOString(),
+      source: "scout_derived_inputs",
+      snapshot: {
+        symbol: setup.symbol,
+        timeframe: setup.timeframe,
+        side,
+        score: setup.score,
+        quality: setup.plan.quality,
+        sourceUpdatedAt: setup.scannedAt ?? null,
+        currentPrice: setup.currentPrice ?? null,
+        evidenceLabels: [...evidenceLabels],
+        active: active ? {
+          volumeState: active.condition.volumeState,
+          volumeRatio: active.condition.volumeRatio ?? null,
+          volatilityState: active.condition.volatilityState,
+          hasDisplacement: Boolean(active.latestDisplacement),
+          displacementDirection: active.latestDisplacement?.direction ?? null,
+          msb: active.msb,
+          choch: active.choch,
+          cisdDirection: active.latestCisd?.direction ?? null,
+          sweepDirection: active.latestSweep?.direction ?? null,
+          inOb: Boolean(active.inOb),
+          obDirection: active.latestOb?.direction ?? null,
+          inFvg: Boolean(active.inFvg),
+          fvgDirection: active.latestFvg?.direction ?? null
+        } : null
+      }
+    },
     data: {
       type: ruleId,
       market,
@@ -120,10 +150,12 @@ export function setupToEvent(
       symbol: setup.symbol,
       timeframe: setup.timeframe,
       side,
-      signal: isGlobalMomentum ? stockSignalTitle(setup.symbol, side).replace("Chart Radar ", "") : ruleId,
+      signal: isGlobalMomentum ? stockSignalTitle(setup.symbol, side) : ruleId,
       is_market_scout: "true",
       is_watchlist: "false",
       evidence: evidenceLabels.join(","),
+      score: String(setup.score),
+      ...(market === "crypto" && !isCryptoMajor(setup.symbol) ? { destination: "crypto_scout" } : {}),
       ...(marketScoutRank !== undefined ? { market_scout_rank: String(marketScoutRank) } : {})
     },
     score: setup.score,
@@ -148,7 +180,7 @@ export function matchedSetupToEvent(
     ruleId,
     alertKind: "watchlist",
     eventKey: `${prefix}:${market}:${setup.symbol}:${setup.timeframe}:${setup.side}:${eventBucket(15)}`,
-    title: market === "stocks" ? "Chart Radar 글로벌 조건 재감지" : "Chart Radar 관심코인 조건 재감지",
+    title: market === "stocks" ? "차트 레이더 글로벌 조건 재감지" : "차트 레이더 관심코인 조건 재감지",
     body:
       market === "stocks"
         ? `${stockSignalLabel(setup.symbol)} ${setup.timeframe} 저장한 조건에 가까운 흐름이 다시 감지되었습니다. 앱에서 근거를 확인해 주세요.`
@@ -226,7 +258,7 @@ export function buildRiskOffEvent(setups: ScoutSetup[]): PushAlertEvent | null {
     ruleId: "stock-momentum",
     alertKind: "risk_off",
     eventKey: `risk-off:stocks:${weakIndex.symbol}:${companion.symbol}:${eventBucket(30)}`,
-    title: "Chart Radar 리스크오프 조합",
+    title: "차트 레이더 리스크오프 조합",
     body: `${stockSignalLabel(weakIndex.symbol)} 약세와 ${stockSignalLabel(companion.symbol)} 강세가 함께 감지됐습니다. 변동성·달러·금 흐름을 확인하세요.`,
     data: {
       type: "stock-momentum",
@@ -268,7 +300,7 @@ export function buildSemiconductorLeadershipEvent(setups: ScoutSetup[]): PushAle
     ruleId: "stock-momentum",
     alertKind: "semiconductor_leadership",
     eventKey: `semiconductor-leadership:stocks:${semiconductor.symbol}:${index.symbol}:${strengthened ? "strong" : "weak"}:${eventBucket(30)}`,
-    title: `Chart Radar 반도체 주도력 ${strengthened ? "강화" : "약화"}`,
+    title: `차트 레이더 반도체 주도력 ${strengthened ? "강화" : "약화"}`,
     body: `${stockSignalLabel(semiconductor.symbol)} 흐름이 ${stockSignalLabel(index.symbol)}보다 ${strengthened ? "강하게" : "약하게"} 감지됐습니다. 지수와 섹터 흐름 차이를 확인하세요.`,
     data: {
       type: "stock-momentum",

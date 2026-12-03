@@ -8,33 +8,33 @@ import { HistoryBackButton } from "@/components/HistoryBackButton";
 
 export const metadata: Metadata = {
   title: "자주 묻는 질문",
-  description: "Chart Radar 서비스 성격, 데이터 기준, Pro와 결제 안내"
+  description: "관심 종목의 사건, 정정, 차트, 알림과 구독 안내"
 };
 
 const faqItems = [
   {
     icon: ShieldCheck,
-    question: "ChartRadar는 투자 조언인가요?",
+    question: "관심 종목에서 무엇을 확인할 수 있나요?",
     answer:
-      "ChartRadar는 시장 상태, 리스크, 확인 조건을 정리하는 판단 보조 도구입니다. 특정 거래 행동이나 성과를 약속하지 않습니다."
+      "종목을 저장하면 지원하는 거래소 공지·프로젝트 발표·기업 공시를 모아 봅니다. 사건 상세에서 원문 게시 시각, 최초 감지 시각, 후속 발표와 정정을 확인할 수 있습니다."
   },
   {
     icon: HelpCircle,
-    question: "가격과 지표는 어디 기준인가요?",
+    question: "사건 차트의 가격과 표식은 어떤 의미인가요?",
     answer:
-      "가격과 지표는 공개 데이터 제공처와 거래소 API 기준으로 집계됩니다. 갱신 지연, 거래소별 차이, 네트워크 상태에 따라 화면 값이 달라질 수 있습니다."
+      "표식은 사건의 기준 시점을 가리킵니다. 거래소·거래쌍·집계 구간은 차트에 표시합니다. 사건 전후에 관측한 가격은 여러 요인의 영향을 받으며, 자료가 없는 구간은 미확보로 표시합니다."
   },
   {
     icon: Sparkles,
     question: "Pro에서는 무엇이 더 열리나요?",
     answer:
-      "Basic은 오늘 결론과 가장 큰 위험을 먼저 보여주고, Pro는 확인할 가격, 해석을 다시 볼 조건, 세부 근거, 알림과 당시 판단 기록을 더 깊게 확인하는 구조입니다."
+      "무료는 관심 종목 2개와 종목별 최근 사건 3건, 그중 한 종목의 중요 공식 사건 알림을 제공합니다. 차트레이더 Pro는 코인과 주식을 합쳐 10개까지 저장하고 종목별 최근 사건 최대 50건, 세부 알림과 가격 이력을 확인합니다. 기존 유료 구독자도 사건 Pro를 이용할 수 있습니다."
   },
   {
     icon: Bell,
-    question: "알림과 판단 기록은 어떻게 쓰나요?",
+    question: "사건 알림과 기존 가격 조건 알림은 어떻게 다른가요?",
     answer:
-      "알림은 선택한 가격 조건의 변화를 확인하는 데 쓰고, 판단 기록은 당시 근거와 결과를 남겨 다음에 다시 볼 조건을 정리하는 데 사용합니다."
+      "사건 알림은 관심 종목에 설정한 유형과 중요도의 공식 발표가 있을 때 보냅니다. 알림을 누르면 해당 사건이 열립니다. 가격 조건 알림은 지정한 시세 조건을 검사하며, 기존 상품의 조건 20개는 이 가격 감시의 한도입니다."
   },
   {
     icon: CreditCard,
@@ -59,7 +59,7 @@ export default function FaqPage() {
             <div>
               <h1 className="text-2xl font-black text-white">자주 묻는 질문</h1>
               <p className="mt-2 text-sm leading-6 text-slate-400 [word-break:keep-all]">
-                ChartRadar를 사용할 때 자주 확인하는 서비스 성격, 데이터 기준, Pro와 결제 안내를 모았습니다.
+                차트 레이더를 사용할 때 자주 확인하는 서비스 성격, 데이터 기준, Pro와 결제 안내를 모았습니다.
               </p>
             </div>
           </div>
@@ -80,6 +80,8 @@ export default function FaqPage() {
         </section>
 
         <section className="grid gap-3 border-y border-white/10 py-4 text-sm leading-6 text-slate-300 sm:grid-cols-3">
+          <Link href="/?view=coverage" className="font-bold hover:text-white">종목별 지원 범위와 출처</Link>
+          <Link href="/pro" className="font-bold hover:text-white">상품별 사건 알림과 가격</Link>
           <Link href="/terms" className="font-bold hover:text-white">
             이용약관
           </Link>

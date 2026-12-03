@@ -1,13 +1,12 @@
 import Link from "next/link";
-import { Header } from "@/components/Header";
-import { AppFooter } from "@/components/AppFooter";
+import { EventWorkspaceFrame } from "@/components/news/EventWorkspaceFrame";
 import { PanelCard, SectionHeader } from "@/components/ui/DesignPrimitives";
 import { APP_VERSION_DISPLAY } from "@/lib/appVersion";
 
 const menuLinks = [
   { href: "/account", label: "회원정보관리", description: "로그인 상태와 계정 정보를 확인합니다." },
-  { href: "/alerts", label: "알림 설정", description: "시장별 알림 조건과 수신 상태를 확인합니다." },
-  { href: "/learn", label: "용어 안내", description: "지표와 시장별 용어를 카테고리별로 설명합니다." },
+  { href: "/?view=alerts", label: "사건 알림", description: "받은 사건과 기기의 수신 설정을 확인합니다." },
+  { href: "/?view=coverage", label: "지원 범위와 출처", description: "연결된 자료와 수집 상태를 확인합니다." },
   { href: "/faq", label: "자주 묻는 질문", description: "서비스 성격, 데이터 기준, Pro와 결제 안내를 확인합니다." },
   { href: "mailto:contact@staronlabs.com", label: "문의", description: "서비스 제휴와 일반 문의는 contact@staronlabs.com으로 보냅니다." },
   { href: "mailto:support@staronlabs.com", label: "고객지원", description: "계정, 결제, 앱 이용 지원은 support@staronlabs.com으로 보냅니다." },
@@ -20,9 +19,9 @@ const menuLinks = [
 
 export default function MenuPage() {
   return (
-    <main className="min-h-screen px-3 pb-10 sm:px-5">
+    <EventWorkspaceFrame view="settings">
       <div className="mx-auto flex w-full max-w-6xl flex-col gap-4 sm:gap-5">
-        <Header />
+
         <PanelCard variant="report" padding="lg">
           <SectionHeader title="메뉴" description="계정, 안내, 정책 페이지로 이동합니다." />
           <div className="mt-4 divide-y divide-ui-line">
@@ -51,8 +50,8 @@ export default function MenuPage() {
             <p className="mt-1 text-xs font-black text-ui-text">{APP_VERSION_DISPLAY}</p>
           </div>
         </PanelCard>
-        <AppFooter />
+
       </div>
-    </main>
+    </EventWorkspaceFrame>
   );
 }

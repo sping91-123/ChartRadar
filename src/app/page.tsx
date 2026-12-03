@@ -1,6 +1,10 @@
-// 첫 진입에서 스플래시, 로그인 선택, 시장 선택 흐름을 연결합니다.
-import { HomeEntryGate } from "@/components/HomeEntryGate";
+import { EventWorkspace } from "@/components/news/EventWorkspace";
 
-export default function Home() {
-  return <HomeEntryGate />;
+export const dynamic="force-dynamic";
+
+export default async function Home({searchParams}:{searchParams:Promise<{view?:string;event?:string;asset?:string}>}) {
+  const params = await searchParams;
+  const view = params.view==="assets" || params.view==="alerts" || params.view==="factors" || params.view==="coverage" ? params.view : "feed";
+  return <EventWorkspace view={params.event?"feed":view} asset={typeof params.asset==="string"?params.asset:null}
+    eventId={typeof params.event==="string"?params.event:null}/>;
 }

@@ -2,7 +2,9 @@
 import { NextResponse } from "next/server";
 import { isFirebaseMessagingConfigured } from "@/lib/server/firebaseMessaging";
 import { resolvePushScannerOrigin } from "@/lib/server/push/scannerOrigin";
-import { isSupabaseAdminConfigured } from "@/lib/server/supabaseAdmin";
+import { drainPublishedNotices } from "../../../../scripts/event-radar-delivery.mjs";
+import { eventRadarEnabled,eventRadarSourceIds } from "@/lib/eventRadar";
+import { isSupabaseAdminConfigured,supabaseAdminRpc } from "@/lib/server/supabaseAdmin";
 import { runPushAlertScan } from "@/lib/server/pushAlertScanner";
 
 export const runtime = "nodejs";
@@ -43,17 +45,23 @@ export async function GET(request: Request) {
     return NextResponse.json({ error: "Supabase 관리자 환경변수가 필요합니다." }, { status: 503 });
   }
   const origin = resolvePushScannerOrigin(request.url);
-  const result = await runPushAlertScan({
-    origin,
-    dryRun,
-    pushDeliveryEnabled: dryRun || isFirebaseMessagingConfigured()
-  });
+  const dispatchEvents=!dryRun && Boolean(process.env.CRON_SECRET) && process.env.EVENT_RADAR_MODE==="published" && eventRadarEnabled();
+  const [legacy,radar]=await Promise.all([
+    runPushAlertScan({origin,dryRun,pushDeliveryEnabled:dryRun || isFirebaseMessagingConfigured()})
+      .then(value=>({ok:true as const,value}),()=>({ok:false as const})),
+    dispatchEvents ? drainPublishedNotices((name,payload)=>supabaseAdminRpc(name,payload,{timeoutMs:8000}),eventRadarSourceIds())
+      .catch(()=>({status:"failed",stop:"database"})) : null
+  ]);
+  if (radar) console.info("[push-cron] event dispatch",radar);
   const scannedAt = new Date().toISOString();
+  if (!legacy.ok) return NextResponse.json({ok:false,scannedAt,radar,error:"push_scan_failed"},{status:503});
+  const result=legacy.value;
   console.info("[push-cron] scan summary", JSON.stringify(scanSummaryLog(result, scannedAt, dryRun)));
   return NextResponse.json({
-    ok: true,
+    radar,
     dryRun,
     scannedAt,
-    ...result
-  });
+    ...result,
+    ok: !radar || !["failed","unknown","unconfigured"].includes(radar.status)
+  },{status:radar && ["failed","unknown","unconfigured"].includes(radar.status)?503:200});
 }

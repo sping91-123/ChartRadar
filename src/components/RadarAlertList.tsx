@@ -58,8 +58,12 @@ function payloadString(payload: Record<string, unknown> | null, keys: string[]) 
 
 function alertKindLabel(payload: Record<string, unknown> | null, ruleId: string) {
   const kind = payloadString(payload, ["alertKind", "alert_kind", "kind", "type"]);
-  if (!kind) return ruleId;
-  return kind.replaceAll("_", " ");
+  if (ruleId === "push-test") return "수신 테스트";
+  const labels: Record<string, string> = {
+    macro: "경제 일정", macro_event: "경제 일정", market_scout: "시장 조건", watchlist: "관심 코인", rapid_move: "급등·급락",
+    global_momentum: "글로벌 흐름", liquidation: "청산 압력", news_impact: "뉴스 영향", risk_off: "위험 증가"
+  };
+  return labels[kind ?? ""] ?? "조건 알림";
 }
 
 function alertScoreLabel(payload: Record<string, unknown> | null) {
@@ -273,6 +277,7 @@ export function RadarAlertList({ market = "crypto" }: { market?: AlertMarket }) 
                     </div>
                     <h3 className={`mt-3 text-sm font-semibold leading-5 ${event.read_at ? "text-ui-muted" : "text-ui-text"}`}>{event.title}</h3>
                     <p className="mt-1 text-sm leading-6 text-ui-muted [word-break:keep-all]">{event.body}</p>
+                    {event.rule_id === "liquidation-pressure" && ["sending", "failed", "partial"].includes(event.delivery_status ?? "") ? <p className="mt-2 text-xs text-ui-muted">{event.delivery_status === "failed" ? "푸시 발송 실패 · 기록만 저장됨" : event.delivery_status === "partial" ? "일부 기기에만 발송 접수" : "발송 결과 확인 중 · 기록은 저장됨"}</p> : null}
                   </div>
                   <div className="shrink-0 text-right text-ui-label font-semibold text-ui-subtle">
                     <Clock3 className="ml-auto mb-1" size={13} aria-hidden />

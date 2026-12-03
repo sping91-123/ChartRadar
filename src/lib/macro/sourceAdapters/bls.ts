@@ -1,5 +1,5 @@
 // BLS 공개 API에서 숫자형 매크로 지표 실제값을 보강합니다.
-import { type MacroSourceEnrichment } from "@/lib/macro/types";
+import type { MacroSourceEnrichment } from "@/lib/macro/types";
 
 type BlsPoint = {
   year: string;
@@ -19,8 +19,8 @@ type BlsApiResponse = {
   };
 };
 
-const BLS_PUBLIC_API_URL = "https://api.bls.gov/publicAPI/v2/timeseries/data/";
-const BLS_SERIES = {
+export const BLS_PUBLIC_API_URL = "https://api.bls.gov/publicAPI/v2/timeseries/data/";
+export const BLS_SERIES = {
   cpi: "CUSR0000SA0",
   coreCpi: "CUSR0000SA0L1E",
   ppi: "WPSFD4",

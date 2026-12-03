@@ -3,7 +3,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Bell, ChevronDown, Loader2, Pause, Play, X } from "lucide-react";
 import { ActionButton, StatusPill } from "@/components/ui/DesignPrimitives";
+import { monitorAlertCopy, monitorConditionDisplayLabel } from "@/lib/perpetualDecisionCopy";
 import type { PerpetualMonitorCapabilities, PerpetualScenarioMonitor } from "@/lib/perpetualMonitor";
+import { monitorEvaluationStatus } from "@/lib/perpetualMonitoringStatus";
+import { startVisiblePolling } from "@/lib/visiblePolling";
+import { readWatchContext, watchIntentLabels } from "@/lib/personalMonitor";
 
 type ManagerState =
   | { status: "idle" | "loading"; monitors: PerpetualScenarioMonitor[]; history: PerpetualScenarioMonitor[] }
@@ -40,6 +44,7 @@ function historyTimeCopy(value: string) {
   const date = new Date(value);
   if (!Number.isFinite(date.getTime())) return "시각 확인 필요";
   return new Intl.DateTimeFormat("ko-KR", {
+    timeZone: "Asia/Seoul",
     month: "numeric",
     day: "numeric",
     hour: "2-digit",
@@ -55,11 +60,27 @@ export function PerpetualMonitorManager({
 }: {
   accessToken?: string | null;
   refreshKey: number;
-  onUsageChange: (count: number) => void;
+  onUsageChange: (count: number, monitors: PerpetualScenarioMonitor[]) => void;
 }) {
   const [state, setState] = useState<ManagerState>({ status: "idle", monitors: [], history: [] });
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [open, setOpen] = useState(false);
   const generationRef = useRef(0);
+
+  useEffect(() => {
+    let frame: number | undefined;
+    const openFromLink = () => {
+      if (window.location.hash !== "#saved-monitors") return;
+      setOpen(true);
+      frame = requestAnimationFrame(() => document.getElementById("saved-monitors")?.scrollIntoView({ block: "start" }));
+    };
+    openFromLink();
+    window.addEventListener("hashchange", openFromLink);
+    return () => {
+      window.removeEventListener("hashchange", openFromLink);
+      if (frame !== undefined) cancelAnimationFrame(frame);
+    };
+  }, [accessToken]);
 
   const load = useCallback(async (signal?: AbortSignal) => {
     if (!accessToken) {
@@ -87,7 +108,7 @@ export function PerpetualMonitorManager({
       const monitors = payload.monitors.filter((monitor) => manageableStatuses.has(monitor.status));
       const history = (payload.history ?? []).filter((monitor) => !manageableStatuses.has(monitor.status)).slice(0, 5);
       setState({ status: "ready", monitors, history, capabilities: payload.capabilities });
-      onUsageChange(payload.capabilities.activeMonitorCount);
+      onUsageChange(payload.capabilities.activeMonitorCount, monitors);
     } catch (error) {
       if (signal?.aborted || generation !== generationRef.current) return;
       setState((current) => ({
@@ -107,6 +128,11 @@ export function PerpetualMonitorManager({
       controller.abort();
     };
   }, [load, refreshKey]);
+
+  useEffect(() => {
+    if (!open || !accessToken || busyId) return;
+    return startVisiblePolling(signal => load(signal), 60_000);
+  }, [open, accessToken, busyId, load]);
 
   const updateMonitor = useCallback(async (monitor: PerpetualScenarioMonitor, action: MonitorAction) => {
     if (!accessToken || busyId) return;
@@ -143,7 +169,7 @@ export function PerpetualMonitorManager({
   const history = state.history;
   const loading = state.status === "loading";
   return (
-    <details className="group bg-ui-panel px-3 py-3 sm:px-5">
+    <details id="saved-monitors" open={open} onToggle={event => setOpen(event.currentTarget.open)} className="group scroll-mt-24 bg-ui-panel px-3 py-3 sm:px-5">
       <summary className="flex min-h-10 cursor-pointer list-none items-center justify-between gap-3 marker:hidden [&::-webkit-details-marker]:hidden">
         <span className="flex min-w-0 items-center gap-2">
           <Bell size={15} className="shrink-0 text-ui-brand" aria-hidden />
@@ -165,21 +191,32 @@ export function PerpetualMonitorManager({
           </div>
         ) : null}
         {monitors.length === 0 && !loading ? (
-          <p className="text-xs leading-5 text-ui-muted">저장된 조건이 없습니다. 최신 정상 분석에서 확인할 가격을 선택할 수 있습니다.</p>
+          <p className="text-xs leading-5 text-ui-muted">저장된 조건이 없습니다. 최신 정상 분석에서 다음에 확인할 조건을 선택할 수 있습니다.</p>
         ) : (
           <div className="divide-y divide-ui-line">
             {monitors.map((monitor) => {
               const status = statusCopy(monitor.status);
               const busy = busyId === monitor.id;
+              const evaluation = monitorEvaluationStatus(monitor);
               return (
                 <article key={monitor.id} className="py-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <p className="text-xs font-black text-ui-text">{monitor.asset.toUpperCase()} · {monitor.timeframe}</p>
+                    <p className="text-xs font-black text-ui-text">{monitor.asset.toUpperCase()} · {monitor.condition.kind === "decision_state_change" ? "여러 시간대 종합" : monitor.timeframe}</p>
                     <StatusPill tone={status.tone}>{status.label}</StatusPill>
                   </div>
-                  <p className="mt-1 text-xs font-semibold leading-5 text-ui-muted [word-break:keep-all]">{monitor.condition.label}</p>
+                  <p className="mt-1 text-xs font-semibold leading-5 text-ui-muted [word-break:keep-all]">{monitorConditionDisplayLabel(monitor.condition)}</p>
+                  {readWatchContext(monitor.condition) ? <p className="mt-1 text-xs font-semibold text-ui-brand">등록한 상황: {watchIntentLabels[readWatchContext(monitor.condition)!.intent]}</p> : null}
+                  <p className="mt-1 text-xs leading-5 text-ui-text [word-break:keep-all]">알림 기준 · {monitorAlertCopy(monitor.condition).trigger}</p>
+                  <p className="mt-0.5 text-[10.5px] leading-4 text-ui-subtle">조건 충족 시 알림함에 1회 기록 후 감시 종료 · 앱 알림 연결 시 푸시</p>
                   <p className="mt-1 text-[10.5px] text-ui-subtle">{expiryCopy(monitor.expiresAt)}</p>
+                  <div className="mt-2 border-l-2 border-ui-line pl-3 text-xs leading-5">
+                    <p className={evaluation.delayed ? "font-semibold text-ui-risk" : "font-semibold text-ui-text"}>{evaluation.label}</p>
+                    <p className="text-ui-muted">{evaluation.detail}</p>
+                    <p className="mt-1 text-ui-subtle">마지막 검사: {monitor.lastEvaluatedAt ? `${historyTimeCopy(monitor.lastEvaluatedAt)} KST` : "아직 없음"}</p>
+                    {evaluation.nextAt ? <p className="text-ui-subtle">다음 확인: 약 {historyTimeCopy(evaluation.nextAt)} KST · 최대 5분 간격</p> : null}
+                  </div>
                   <div className="mt-2 flex flex-wrap gap-2">
+                    <ActionButton tone="secondary" href={`/crypto/tracking?asset=${monitor.asset}&monitor=${monitor.id}`}>당시와 현재 비교</ActionButton>
                     {monitor.status === "active" ? (
                       <ActionButton tone="secondary" disabled={busy} onClick={() => void updateMonitor(monitor, "pause")}>
                         {busy ? <Loader2 size={14} className="animate-spin" aria-hidden /> : <Pause size={14} aria-hidden />} 일시 정지
@@ -226,10 +263,10 @@ export function PerpetualMonitorManager({
                 return (
                   <article key={monitor.id} className="py-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <p className="text-xs font-black text-ui-text">{monitor.asset.toUpperCase()} · {monitor.timeframe}</p>
+                      <p className="text-xs font-black text-ui-text">{monitor.asset.toUpperCase()} · {monitor.condition.kind === "decision_state_change" ? "여러 시간대 종합" : monitor.timeframe}</p>
                       <StatusPill tone={status.tone}>{status.label}</StatusPill>
                     </div>
-                    <p className="mt-1 text-xs font-semibold leading-5 text-ui-muted [word-break:keep-all]">{monitor.condition.label}</p>
+                    <p className="mt-1 text-xs font-semibold leading-5 text-ui-muted [word-break:keep-all]">{monitorConditionDisplayLabel(monitor.condition)}</p>
                     <div className="mt-1 flex flex-wrap items-center justify-between gap-2">
                       <time className="text-[10.5px] text-ui-subtle" dateTime={status.time}>{historyTimeCopy(status.time)}</time>
                       {reviewLinks.length > 0 ? (

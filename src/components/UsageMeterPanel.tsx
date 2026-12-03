@@ -21,13 +21,16 @@ function barColor(percent: number, isOverFree: boolean) {
 }
 
 function UsageRow({ state, isPaid }: { state: ReturnType<typeof getUsageBucketStates>[number]; isPaid: boolean }) {
-  const activeLimit = Math.max(1, isPaid ? state.proDailyLimit : state.freeDailyLimit);
-  const displayedUsed = Math.min(state.used, activeLimit);
-  const activeRemaining = Math.max(0, activeLimit - state.used);
-  const activePercent = Math.min(100, Math.round((state.used / activeLimit) * 100));
-  const isOverActiveLimit = state.used >= activeLimit;
+  const unlimited = isPaid && state.proDailyLimit === null;
+  const activeLimit = Math.max(1, isPaid ? state.proDailyLimit ?? state.freeDailyLimit : state.freeDailyLimit);
+  const displayedUsed = unlimited ? state.used : Math.min(state.used, activeLimit);
+  const activeRemaining = unlimited ? null : Math.max(0, activeLimit - state.used);
+  const activePercent = unlimited ? 0 : Math.min(100, Math.round((state.used / activeLimit) * 100));
+  const isOverActiveLimit = unlimited ? false : state.used >= activeLimit;
   const limitCopy = isPaid
-    ? `오늘 ${state.proDailyLimit}회까지 반복 확인할 수 있습니다.`
+    ? unlimited
+      ? "상품상 일일 제한 없이 다시 확인할 수 있습니다."
+      : `오늘 ${state.proDailyLimit}회까지 반복 확인할 수 있습니다.`
     : `처음 ${state.freeDailyLimit}회 이후에는 Pro에서 장중 재확인이 열립니다.`;
 
   return (
@@ -44,14 +47,14 @@ function UsageRow({ state, isPaid }: { state: ReturnType<typeof getUsageBucketSt
               : "border-accent-blue/30 bg-accent-blue/10 text-accent-blue"
           }`}
         >
-          {displayedUsed}/{activeLimit}
+          {unlimited ? `${displayedUsed}회` : `${displayedUsed}/${activeLimit}`}
         </span>
       </div>
       <div className="mt-3 h-2 overflow-hidden rounded-full bg-white/10">
         <div className={`h-full rounded-full ${barColor(activePercent, isOverActiveLimit)}`} style={{ width: `${activePercent}%` }} />
       </div>
       <div className="mt-2 flex items-center justify-between gap-3 text-[11px] font-bold text-slate-500">
-        <span>오늘 남음 {activeRemaining}회</span>
+        <span>{activeRemaining === null ? "오늘 제한 없음" : `오늘 남음 ${activeRemaining}회`}</span>
         <span className="text-right">{limitCopy}</span>
       </div>
     </div>
@@ -62,13 +65,13 @@ const initialUsageSnapshot: UsageSnapshot = { dateKey: "", counts: {} };
 
 const scopedUsageCopy: Record<BillingPageScope, { free: string; paid: string; proHref: string; ctaLabel: string }> = {
   all: {
-    free: "Basic에서는 방향 요약만 제공합니다. 확인할 가격, 해석을 다시 볼 조건, 세부 위험은 Pro에서 확인할 수 있습니다.",
+    free: "Basic에서는 방향 요약과 첫 판단 기준을 제공합니다. 추가 조건과 세부 위험은 Pro에서 확인할 수 있습니다.",
     paid: "All Market Pro 판단 보조 모드입니다. 코인과 글로벌 전체 시장 판단, 리스크 점검, 알림을 함께 확인할 수 있습니다.",
     proHref: "/pro",
     ctaLabel: "All Market Pro 보기"
   },
   crypto: {
-    free: "Basic에서는 방향 요약만 제공합니다. BTC·ETH와 알트의 확인할 가격, 해석을 다시 볼 조건, 세부 위험은 Coin Pro에서 확인할 수 있습니다.",
+    free: "Basic에서는 BTC·ETH와 알트의 방향 요약과 첫 판단 기준을 제공합니다. 추가 조건과 세부 위험은 Coin Pro에서 확인할 수 있습니다.",
     paid: "Coin Pro 판단 보조 모드입니다. 코인 상세 판단, BTC/ETH·알트 리스크, 추적 조건을 반복 확인할 수 있습니다.",
     proHref: "/pro?market=crypto",
     ctaLabel: "Coin Pro 보기"

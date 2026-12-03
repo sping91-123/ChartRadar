@@ -5,10 +5,18 @@ import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
 import { CalendarClock, ChevronDown, ChevronRight, ExternalLink, Minus, Radio, TrendingDown, TrendingUp } from "lucide-react";
 import { type MacroEventItem } from "@/data/macroEvents";
-import { isHighImpactMacroEvent, isHomePriorityMacro } from "@/lib/homeMacroPriority";
+import { isHighImpactMacroEvent, isHomePriorityMacro, isSameKstDate } from "@/lib/homeMacroPriority";
 import { getMacroCalendarFallbackPayload, type MacroCalendarPayload } from "@/lib/macroCalendar";
-import { assessMacroImpact, type MacroImpactAssessment } from "@/lib/macro/macroImpact";
+import { assessMacroImpact, supportsMacroImpactAssessment, type MacroImpactAssessment } from "@/lib/macro/macroImpact";
 import { StatusPill } from "@/components/ui/DesignPrimitives";
+import {
+  fomcCompactFields,
+  fomcConfidenceLabel,
+  fomcDecisionShortLabel,
+  fomcStanceTextClass,
+  fomcStanceTone,
+  isFomcPolicyLabel
+} from "@/lib/fomcPolicyPresentation";
 
 const RECENT_RELEASE_WINDOW_MS = 24 * 60 * 60 * 1000;
 const COMPACT_UPCOMING_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -38,20 +46,6 @@ function isDocumentEvent(item: MacroEventItem) {
 
 function hasReleaseTimePassed(item: MacroEventItem) {
   return eventTime(item) <= Date.now();
-}
-
-function kstDateKey(input: number | string) {
-  const date = typeof input === "number" ? new Date(input) : new Date(input);
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Seoul",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit"
-  }).format(date);
-}
-
-function isSameKstDate(input: string) {
-  return kstDateKey(input) === kstDateKey(Date.now());
 }
 
 function isRecentlyReleased(item: MacroEventItem) {
@@ -488,10 +482,17 @@ function MacroNewsValue({ label, value, pending = false, blankWhenMissing = fals
 }
 
 function MacroNewsItem({ item, sectionLabel, market, subdued = false, released = false }: { item: MacroEventItem; sectionLabel: string; market: "crypto" | "stocks"; subdued?: boolean; released?: boolean }) {
-  const sourceUrl = item.officialUrl ?? item.sourceUrl;
+  const fomcAssessment = item.fomcPolicyAssessment;
+  const isFomcPolicyEvent = isFomcPolicyLabel(item.label);
+  const sourceUrl = fomcAssessment?.statementUrl ?? item.officialUrl ?? item.sourceUrl;
   const pendingActual = !hasActualValue(item) && hasReleaseTimePassed(item) && !isDocumentEvent(item);
   const showSectionLabel = Boolean(sectionLabel && !(released && sectionLabel === "발표"));
   const impactAssessment = assessMacroImpact(item);
+  const valueFields = fomcAssessment
+    ? fomcCompactFields(fomcAssessment)
+    : isFomcPolicyEvent
+      ? [["결정", hasReleaseTimePassed(item) ? "분석 대기" : "발표 후"], ["기조", "분석 대기"], ["금리경로", "분석 대기"]] as const
+      : null;
 
   return (
     <article className={`py-2 first:pt-0 ${subdued ? "opacity-95" : ""}`}>
@@ -499,15 +500,27 @@ function MacroNewsItem({ item, sectionLabel, market, subdued = false, released =
         {showSectionLabel ? <StatusPill tone="info" className="min-h-5 px-1.5 text-[10px]">{sectionLabel}</StatusPill> : null}
         <StatusPill tone={hasReleaseTimePassed(item) ? "watch" : "info"} className="min-h-5 px-1.5 text-[10px]">{compactStatusLabel(item)}</StatusPill>
         <StatusPill tone={isHighImpactMacro(item) ? "risk" : "info"} className="min-h-5 px-1.5 text-[10px]">{impactLabel(item)}</StatusPill>
+        {fomcAssessment ? <StatusPill tone={fomcStanceTone(fomcAssessment)} className="min-h-5 px-1.5 text-[10px]">FOMC · {fomcAssessment.stanceLabel}</StatusPill> : null}
         {impactAssessment ? <MacroImpactPill assessment={impactAssessment} market={market} /> : null}
       </div>
       <h4 className="mt-1.5 line-clamp-2 text-sm font-semibold leading-5 text-ui-text [word-break:keep-all]">{macroLabel(item.label)}</h4>
       <p className="mt-0.5 text-[11px] font-semibold leading-4 text-ui-muted">한국시간 {item.dateKst}</p>
-      <div className="mt-1.5 grid grid-cols-3 gap-x-2 gap-y-1 text-left min-[420px]:flex min-[420px]:flex-wrap min-[420px]:gap-x-3">
-        <MacroNewsValue label={isDocumentEvent(item) ? "상태" : "실제"} value={displayActual(item)} pending={pendingActual} blankWhenMissing />
-        <MacroNewsValue label="예측" value={displayItemConsensusValue(item)} pending={displayItemConsensusValue(item).startsWith("예측 확인")} />
-        <MacroNewsValue label="이전" value={displayItemPreviousValue(item)} pending={displayItemPreviousValue(item) === "이전 확인 필요"} />
-      </div>
+      {valueFields ? (
+        <dl className="mt-1.5 grid grid-cols-3 gap-1 text-left">
+          {valueFields.map(([label, value]) => (
+            <div key={label} className="min-w-0 bg-ui-inset/55 px-2 py-1">
+              <dt className="text-[9px] font-bold text-ui-subtle">{label}</dt>
+              <dd className="truncate text-[11px] font-black text-ui-text" title={value}>{value}</dd>
+            </div>
+          ))}
+        </dl>
+      ) : (
+        <div className="mt-1.5 grid grid-cols-3 gap-x-2 gap-y-1 text-left min-[420px]:flex min-[420px]:flex-wrap min-[420px]:gap-x-3">
+          <MacroNewsValue label={isDocumentEvent(item) ? "상태" : "실제"} value={displayActual(item)} pending={pendingActual} blankWhenMissing />
+          <MacroNewsValue label="예측" value={displayItemConsensusValue(item)} pending={displayItemConsensusValue(item).startsWith("예측 확인")} />
+          <MacroNewsValue label="이전" value={displayItemPreviousValue(item)} pending={displayItemPreviousValue(item) === "이전 확인 필요"} />
+        </div>
+      )}
       {impactAssessment ? (
         <p className="mt-1.5 text-[11px] font-semibold leading-5 text-ui-muted [word-break:keep-all]">
           <span className={macroImpactToneClass(impactAssessment)}>{`${macroImpactLensLabel(market)} · ${impactAssessment.verdict}`}</span>
@@ -515,10 +528,18 @@ function MacroNewsItem({ item, sectionLabel, market, subdued = false, released =
           {impactAssessment.confidence === "provisional" ? " · 공식 발표값 확인 전 잠정 해석" : " · 공식 발표값 기준"}
         </p>
       ) : null}
-      <p className="mt-1.5 min-w-0 whitespace-normal text-xs leading-relaxed text-ui-muted [overflow-wrap:anywhere] [word-break:keep-all]">{item.marketImpact}</p>
+      {fomcAssessment ? (
+        <div className="mt-1.5 space-y-1 text-xs leading-relaxed text-ui-muted [overflow-wrap:anywhere] [word-break:keep-all]" role="status" aria-live="polite">
+          <p><strong className={fomcStanceTextClass(fomcAssessment)}>{market === "crypto" ? "코인" : "주식"} 단기 · {fomcAssessment.riskAssetLabel}</strong></p>
+          <p>{fomcAssessment.rationale} 실제 인상·인하 확률과 발표 뒤 가격 반응은 별도로 확인해야 합니다.</p>
+          <p className="text-[11px] font-semibold text-ui-subtle">{fomcAssessment.coverageLabel} · 신뢰 {fomcConfidenceLabel(fomcAssessment)}</p>
+        </div>
+      ) : (
+        <p className="mt-1.5 min-w-0 whitespace-normal text-xs leading-relaxed text-ui-muted [overflow-wrap:anywhere] [word-break:keep-all]">{isFomcPolicyEvent && hasReleaseTimePassed(item) ? "공식 성명 원문 분석이 완료될 때까지 정책 기조 판단을 보류합니다." : item.marketImpact}</p>
+      )}
       {sourceUrl ? (
         <a href={sourceUrl} target="_blank" rel="noreferrer" className="mt-1.5 inline-flex max-w-full items-center gap-1 text-[11px] font-semibold text-ui-brand hover:underline">
-          <span className="truncate">{item.actualProvenance === "official" ? "공식 발표값 출처" : item.officialUrl ? "공식 일정 출처" : "출처"}</span>
+          <span className="truncate">{fomcAssessment ? "Fed 공식 성명" : item.actualProvenance === "official" ? "공식 발표값 출처" : item.officialUrl ? "공식 일정 출처" : "출처"}</span>
           <ExternalLink size={11} className="shrink-0" aria-hidden />
         </a>
       ) : null}
@@ -552,9 +573,10 @@ export function MacroTicker({
   const nearestUpcoming = upcomingItems[0];
   const featuredUpcomingItems = upcomingItems.slice(0, isUpcomingExpanded ? 8 : 2);
   const laterUpcomingItems = upcomingItems.slice(1, 7);
+  const isCryptoHome = pathname === "/crypto/home";
   const isNewsMacroReport = compact && !homePriorityAware && (pathname === "/news" || pathname === "/crypto/news");
   const homePriorityItem = homePriorityAware ? getHomePriorityItem(displayItems) : undefined;
-  const homeVisibleItems = homePriorityAware ? displayItems.filter(isVisibleCompactImpact) : [];
+  const homeVisibleItems = homePriorityAware ? displayItems.filter(isHighImpactMacro) : [];
   const homeNearestUpcoming = homePriorityAware ? getUpcomingItems(homeVisibleItems)[0] : undefined;
   const homePreviousRelease = getPreviousReleasedItems(
     homePriorityAware ? homeVisibleItems : displayItems.filter(isVisibleCompactImpact)
@@ -689,6 +711,7 @@ export function MacroTicker({
       ? homePriorityItem ?? homeNearestUpcoming ?? homePreviousRelease
       : getCompactItem(displayItems);
     if (!item) {
+      const emptyHref = market === "stocks" ? "/schedule?market=global" : "/schedule?market=crypto";
       return (
         <section className="space-y-1.5" aria-labelledby={homePriorityAware ? "home-macro-title" : undefined}>
           {homePriorityAware ? (
@@ -697,10 +720,15 @@ export function MacroTicker({
               <span className={`text-[10px] font-semibold ${homeCalendarTrustClass}`} title={calendarWarning}>{homeCalendarTrustLabel}</span>
             </div>
           ) : null}
-          <div className="flex min-h-12 items-center justify-between gap-3 rounded-ui-lg bg-ui-panel px-3 py-2 text-xs font-bold leading-5 text-slate-500 [word-break:keep-all]">
-            <span>{calendarLoadFailed ? "공식 일정을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요." : "자동 캘린더에서 이번 주 주요 일정을 확인하는 중입니다."}</span>
-            {calendarLoadFailed ? <button type="button" onClick={() => setCalendarRetryKey((value) => value + 1)} className="shrink-0 font-black text-ui-brand underline">다시 시도</button> : null}
+          <div className="flex min-h-12 items-center justify-between gap-3 rounded-ui-lg border border-ui-line bg-ui-panel px-3 py-2 text-xs font-bold leading-5 text-slate-500 [word-break:keep-all]">
+            <span>{calendarLoadFailed ? "공식 일정을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요." : hasLoadedCalendar ? "가까운 중요 일정 없음" : "중요 일정을 확인하는 중입니다."}</span>
+            {calendarLoadFailed ? (
+              <button type="button" onClick={() => setCalendarRetryKey((value) => value + 1)} className="shrink-0 font-black text-ui-brand underline">다시 시도</button>
+            ) : homePriorityAware ? (
+              <Link href={emptyHref} className="shrink-0 font-black text-ui-brand hover:underline">전체 일정</Link>
+            ) : null}
           </div>
+          {homePriorityAware && calendarWarningText ? <p className="rounded-ui-sm bg-ui-risk/[0.06] px-2.5 py-1.5 text-[10px] font-semibold leading-4 text-ui-risk" role="status">{calendarWarningText}</p> : null}
         </section>
       );
     }
@@ -710,55 +738,96 @@ export function MacroTicker({
     const primaryValueLabel = isDocumentEvent(item) ? "상태" : "실제";
     const primaryValue = displayActual(item);
     const impactAssessment = assessMacroImpact(item);
+    const fomcAssessment = item.fomcPolicyAssessment;
+    const isFomcPolicyEvent = isFomcPolicyLabel(item.label);
+    const fomcFields = fomcAssessment
+      ? fomcCompactFields(fomcAssessment)
+      : isFomcPolicyEvent
+        ? [["결정", isReleased ? "분석 대기" : "발표 후"], ["기조", "분석 대기"], ["금리경로", "분석 대기"]] as const
+        : null;
     const ImpactIcon = impactAssessment?.verdict === "호재" ? TrendingUp : impactAssessment?.verdict === "악재" ? TrendingDown : impactAssessment ? Minus : null;
+    const FomcIcon = fomcAssessment?.riskAssetImpact === "tailwind" ? TrendingUp : fomcAssessment?.riskAssetImpact === "headwind" ? TrendingDown : fomcAssessment ? Minus : null;
     const impactToneClass = macroImpactToneClass(impactAssessment);
     const homePreviousImpact = homePreviousRelease ? assessMacroImpact(homePreviousRelease) : null;
     const href = market === "stocks" ? "/schedule?market=global" : "/schedule?market=crypto";
+    const shouldShowPreviousReleaseSummary = !isReleased && homePreviousRelease && homePreviousRelease.id !== item.id && (!isCryptoHome || Boolean(homePreviousImpact));
+    const previousReleaseSummary = shouldShowPreviousReleaseSummary && homePreviousRelease ? (
+      <Link
+        href={href}
+        className="flex min-h-8 flex-wrap items-center justify-between gap-x-2 gap-y-1 rounded-ui-lg bg-ui-inset/35 px-2.5 py-1.5 text-[10.5px] font-semibold text-ui-muted transition hover:bg-ui-inset"
+        data-testid={isCryptoHome ? "home-previous-macro-release" : undefined}
+      >
+        <span className="min-w-0 flex-[1_1_210px] truncate"><strong className="text-ui-text">직전 발표</strong> · {macroLabel(homePreviousRelease.label)} · 실제 {displayActual(homePreviousRelease) || "확인 중"}</span>
+        <span className="inline-flex shrink-0 items-center gap-2">
+          {homePreviousImpact ? (
+            <span className={`rounded px-1.5 py-0.5 font-black ${macroImpactBadgeClass(homePreviousImpact)}`} title={`${macroImpactLensLabel(market)} · ${homePreviousImpact.reason}`}>
+              {macroImpactDisplayLabel(homePreviousImpact, market)}
+            </span>
+          ) : null}
+          <span className="text-ui-subtle">{homePreviousRelease.dateKst}</span>
+        </span>
+      </Link>
+    ) : null;
 
     if (homePriorityAware) {
-      const sourceUrl = item.officialUrl ?? item.sourceUrl;
-      const sourceLabel = item.actualProvenance === "official"
-        ? "공식 발표값 출처"
-        : item.officialUrl ? "공식 일정 출처" : "출처";
       const homePrimaryValue = primaryValue || (isReleased ? "확인 중" : "발표 전");
-      const impactSummary = impactAssessment
-        ? `${macroSurpriseLabel(impactAssessment)} · ${impactAssessment.confidence === "confirmed" ? "공식 확정" : "잠정 해석"}`
-        : `${compactStatusLabel(item)} · ${isReleased ? homeCalendarTrustLabel : "발표 후 호재·악재 판정"}`;
+      const isToday = isSameKstDate(item.releaseAt);
+      const supportsImpactAssessment = supportsMacroImpactAssessment(item);
+      const pendingImpactLabel = isFomcPolicyEvent
+        ? isReleased ? "정책 기조 분석 중" : "발표 후 정책 기조"
+        : isDocumentEvent(item)
+          ? isReleased ? "공식 내용 분석 중" : "공식 내용 확인 후 분석"
+          : !supportsImpactAssessment
+            ? isReleased ? "결과 해석 확인 중" : "발표 후 결과 해석"
+            : isReleased ? "결과 판정 대기" : "발표 후 호재·악재";
+      const impactSummary = fomcAssessment
+        ? `FOMC ${fomcAssessment.stanceLabel} · ${fomcAssessment.rationale} · ${fomcAssessment.coverageLabel} · 신뢰 ${fomcConfidenceLabel(fomcAssessment)}`
+        : impactAssessment
+        ? `${macroImpactDisplayLabel(impactAssessment, market)} · ${macroSurpriseLabel(impactAssessment)} · ${impactAssessment.reason} · ${impactAssessment.confidence === "confirmed" ? "공식 확정" : "잠정 해석"}`
+        : `${compactStatusLabel(item)} · ${pendingImpactLabel}${isReleased ? ` · ${homeCalendarTrustLabel}` : ""}`;
 
       return (
-        <section aria-labelledby="home-macro-title">
+        <section className="space-y-1.5" aria-labelledby="home-macro-title">
           <h2 id="home-macro-title" className="sr-only">오늘 거래 전 확인</h2>
           <details
-            className="group overflow-hidden rounded-ui-lg border border-amber-400/25 bg-ui-panel"
+            className={`group overflow-hidden rounded-ui-lg border ${isToday ? "border-signal-warning/45 bg-signal-warning/[0.06]" : "border-ui-line bg-ui-panel"}`}
             data-testid="home-macro-compact"
           >
-            <summary className="cursor-pointer list-none px-2.5 py-2 outline-none transition hover:bg-ui-elevated focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ui-brand [&::-webkit-details-marker]:hidden">
-              <div className="flex min-h-4 items-center justify-between gap-2 text-[10px] font-black leading-4">
-                <time dateTime={item.releaseAt} className="min-w-0 truncate text-ui-text">{item.dateKst}</time>
-                <span className="shrink-0 text-amber-300">{impactLabel(item)}</span>
-              </div>
-
-              <div className="mt-0.5 flex min-w-0 items-center gap-2">
-                <p className="min-w-0 flex-1 truncate text-[13px] font-black leading-[19px] text-white" title={macroLabel(item.label)}>
-                  {macroLabel(item.label)}
-                </p>
-                {impactAssessment ? (
-                  <span className={`shrink-0 text-[10px] font-black leading-4 ${impactToneClass}`}>
-                    {macroImpactDisplayLabel(impactAssessment, market)}
+            <summary className="flex min-h-11 cursor-pointer list-none items-center gap-2 px-2.5 py-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ui-brand marker:hidden [&::-webkit-details-marker]:hidden">
+              <div className="min-w-0 flex-1">
+                <div className="flex min-h-4 items-center gap-1.5 text-[10px] font-black leading-4">
+                  <time dateTime={item.releaseAt} className="min-w-0 truncate text-ui-text">{item.dateKst}</time>
+                  <span className="shrink-0 text-ui-risk">영향도 높음</span>
+                  {isToday ? <span className="shrink-0 rounded-full bg-signal-warning/15 px-1.5 text-signal-warning">오늘 발표</span> : null}
+                </div>
+                <div className="mt-0.5 flex min-w-0 items-center gap-2">
+                  <span className="min-w-0 flex-1 truncate text-[13px] font-black leading-[19px] text-white" title={macroLabel(item.label)}>{macroLabel(item.label)}</span>
+                  <span className="flex shrink-0 items-center gap-1.5">
+                    {fomcAssessment && FomcIcon ? (
+                      <span className={`inline-flex items-center gap-0.5 text-[10px] font-black leading-4 ${fomcStanceTextClass(fomcAssessment)}`} aria-label={`FOMC ${fomcAssessment.stanceLabel}`}>
+                        <FomcIcon size={11} aria-hidden /> FOMC {fomcAssessment.stanceLabel}
+                      </span>
+                    ) : impactAssessment && ImpactIcon ? (
+                      <span className={`inline-flex items-center gap-0.5 text-[10px] font-black leading-4 ${impactToneClass}`} aria-label={macroImpactDisplayLabel(impactAssessment, market)}>
+                        <ImpactIcon size={11} aria-hidden /> {impactAssessment.badgeLabel}
+                      </span>
+                    ) : isCryptoHome ? (
+                      <span className="text-[10px] font-black leading-4 text-ui-subtle">{pendingImpactLabel}</span>
+                    ) : null}
+                    <span className={`text-[10px] font-black leading-4 ${compactStateClass(item)}`}>{eventKind} · {compactStatusLabel(item)}</span>
                   </span>
-                ) : (
-                  <span className={`shrink-0 text-[10px] font-black leading-4 ${compactStateClass(item)}`}>
-                    {eventKind}
-                  </span>
-                )}
+                </div>
               </div>
+              <ChevronDown size={15} className="shrink-0 text-ui-muted transition-transform group-open:rotate-180 motion-reduce:transition-none" aria-hidden />
+            </summary>
 
+            <div className="border-t border-ui-line/70 px-2.5 py-2">
               <dl className="mt-1 grid grid-cols-3 gap-1">
-                {[
+                {(fomcFields ?? [
                   [primaryValueLabel, homePrimaryValue],
                   ["예측", displayConsensusValue(item)],
                   ["이전", displayPreviousValue(item)]
-                ].map(([label, value]) => (
+                ]).map(([label, value]) => (
                   <div key={label} className="min-w-0 rounded-md bg-ui-inset/70 px-2 py-1">
                     <dt className="text-[9px] font-bold leading-3 text-ui-subtle">{label}</dt>
                     <dd className="truncate text-xs font-black leading-4 text-ui-text" title={value}>{value}</dd>
@@ -766,79 +835,20 @@ export function MacroTicker({
                 ))}
               </dl>
 
-              <div className="mt-1 flex min-h-[18px] items-center justify-between gap-2 text-[10px] font-bold leading-[18px]">
-                <span className={`min-w-0 truncate ${impactAssessment ? impactToneClass : homeCalendarTrustClass}`} title={impactAssessment?.reason ?? calendarWarning ?? homeCalendarTrustLabel}>
+              <div className="mt-2 space-y-1.5 text-[10px] font-bold leading-[18px]">
+                <p className={`${fomcAssessment ? fomcStanceTextClass(fomcAssessment) : impactAssessment ? impactToneClass : homeCalendarTrustClass} [word-break:keep-all]`}>
                   {impactSummary}
-                </span>
-                <span className="inline-flex shrink-0 items-center gap-0.5 text-ui-subtle">
-                  상세
-                  <ChevronDown size={13} className="transition-transform group-open:rotate-180" aria-hidden />
-                </span>
-              </div>
-            </summary>
-
-            <div id="home-macro-detail" data-testid="home-macro-detail" className="space-y-2 border-t border-ui-border/70 px-2.5 py-2.5 text-[11px] leading-5 text-ui-muted">
-              <p className="font-black text-ui-text [word-break:keep-all]">{macroLabel(item.label)}</p>
-              {impactAssessment ? (
-                <p className="[word-break:keep-all]">
-                  <strong className={impactToneClass}>{macroImpactLensLabel(market)} · {impactAssessment.verdict}</strong>
-                  {` · ${impactAssessment.reason}`}
-                  {impactAssessment.confidence === "provisional" ? " · 공식 발표값 확인 전 잠정 해석" : " · 공식 발표값 기준"}
                 </p>
-              ) : (
-                <p className="[word-break:keep-all]">{item.marketImpact}</p>
-              )}
-
-              <dl className="grid grid-cols-3 gap-1">
-                {[
-                  [primaryValueLabel, homePrimaryValue],
-                  ["예측", displayConsensusValue(item)],
-                  ["이전", displayPreviousValue(item)]
-                ].map(([label, value]) => (
-                  <div key={label} className="min-w-0 rounded-md bg-ui-inset/60 px-2 py-1.5">
-                    <dt className="text-[9px] font-bold text-ui-subtle">{label}</dt>
-                    <dd className="break-words font-black text-ui-text">{value}</dd>
-                  </div>
-                ))}
-              </dl>
-
-              {calendarWarningText ? (
-                <p className="rounded-md bg-amber-400/[0.06] px-2 py-1.5 font-semibold text-amber-200" role="status">
-                  {calendarWarningText}
-                </p>
-              ) : null}
-
-              {!isReleased && homePreviousRelease && homePreviousRelease.id !== item.id ? (
-                <div className="rounded-md bg-ui-inset/45 px-2 py-1.5">
-                  <div className="flex flex-wrap items-center justify-between gap-1">
-                    <strong className="text-ui-text">직전 발표 · {macroLabel(homePreviousRelease.label)}</strong>
-                    {homePreviousImpact ? (
-                      <span className={`rounded px-1.5 py-0.5 text-[10px] font-black ${macroImpactBadgeClass(homePreviousImpact)}`}>
-                        {macroImpactDisplayLabel(homePreviousImpact, market)}
-                      </span>
-                    ) : null}
-                  </div>
-                  <p className="mt-0.5 [word-break:keep-all]">
-                    {homePreviousRelease.dateKst} · 실제 {displayActual(homePreviousRelease) || "확인 중"} · 예측 {displayConsensusValue(homePreviousRelease)} · 이전 {displayPreviousValue(homePreviousRelease)}
-                  </p>
-                </div>
-              ) : null}
-
-              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-ui-border/60 pt-2">
-                <span className={`font-semibold ${homeCalendarTrustClass}`}>{homeCalendarTrustLabel}</span>
-                <span className="inline-flex items-center gap-3">
-                  {sourceUrl ? (
-                    <a href={sourceUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 font-black text-ui-brand hover:underline">
-                      {sourceLabel} <ExternalLink size={11} aria-hidden />
-                    </a>
-                  ) : null}
-                  <Link href={href} className="inline-flex items-center gap-1 font-black text-ui-brand hover:underline">
+                <div className="flex justify-end">
+                  <Link href={href} className="inline-flex items-center gap-0.5 text-ui-brand hover:underline">
                     전체 일정 <ChevronRight size={12} aria-hidden />
                   </Link>
-                </span>
+                </div>
               </div>
             </div>
           </details>
+          {previousReleaseSummary}
+          {calendarWarningText ? <p className="rounded-ui-sm bg-ui-risk/[0.06] px-2.5 py-1.5 text-[10px] font-semibold leading-4 text-ui-risk" role="status">{calendarWarningText}</p> : null}
         </section>
       );
     }
@@ -856,7 +866,12 @@ export function MacroTicker({
         <Link href={href} className="group flex min-h-10 items-start gap-1.5 rounded-ui-lg bg-ui-panel px-2.5 py-2 transition hover:bg-ui-elevated">
           <div className={`flex w-10 shrink-0 flex-col items-center justify-start gap-0.5 text-center text-[10px] font-black leading-3 ${isReleased ? "text-signal-warning" : "text-accent-blue"}`}>
             <span>{eventKind}</span>
-            {impactAssessment && ImpactIcon ? (
+            {fomcAssessment && FomcIcon ? (
+              <span className={`inline-flex flex-col items-center justify-center gap-0.5 ${fomcStanceTextClass(fomcAssessment)}`} aria-label={`FOMC ${fomcAssessment.stanceLabel}`}>
+                <FomcIcon size={14} aria-hidden />
+                <span className="text-[9px] font-black leading-none">{fomcAssessment.stanceLabel}</span>
+              </span>
+            ) : impactAssessment && ImpactIcon ? (
               <span className={`inline-flex flex-col items-center justify-center gap-0.5 ${impactToneClass}`} aria-label={macroImpactDisplayLabel(impactAssessment, market)}>
                 <ImpactIcon size={14} aria-hidden />
                 <span className="text-[9px] font-black leading-none">{impactAssessment.badgeLabel}</span>
@@ -867,32 +882,26 @@ export function MacroTicker({
           </div>
           <div className="min-w-0 flex-1">
             <p className="line-clamp-4 text-[10.5px] font-black leading-4 text-white [word-break:keep-all]">
-              {macroLabel(item.label)} · <span className={compactStateClass(item)}>{compactStatusLabel(item)}</span> · {impactLabel(item)}
+              {macroLabel(item.label)} · <span className={compactStateClass(item)}>{compactStatusLabel(item)}</span> · {fomcAssessment ? fomcAssessment.ratePathLabel : impactLabel(item)}
             </p>
             <p className="text-[10.5px] font-bold leading-[15px] text-slate-500 [word-break:keep-all]">
               <span>한국시간 {item.dateKst}</span>
             </p>
-            <p className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-bold leading-[15px] text-slate-500 [overflow-wrap:anywhere] [word-break:keep-all]">
-              <span>{primaryValueLabel} {primaryValue}</span>
-              <span>예측 {displayConsensusValue(item)}</span>
-              <span>이전 {displayPreviousValue(item)}</span>
-            </p>
+            {fomcFields ? (
+              <p className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-bold leading-[15px] text-slate-500 [overflow-wrap:anywhere] [word-break:keep-all]">
+                {fomcFields.map(([label, value]) => <span key={label}>{label} {value}</span>)}
+              </p>
+            ) : (
+              <p className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-bold leading-[15px] text-slate-500 [overflow-wrap:anywhere] [word-break:keep-all]">
+                <span>{primaryValueLabel} {primaryValue}</span>
+                <span>예측 {displayConsensusValue(item)}</span>
+                <span>이전 {displayPreviousValue(item)}</span>
+              </p>
+            )}
           </div>
           <ChevronRight size={14} className="shrink-0 text-slate-600 transition group-hover:text-accent-blue" aria-hidden />
         </Link>
-        {!isReleased && homePreviousRelease && homePreviousRelease.id !== item.id ? (
-          <Link href={href} className="flex min-h-8 flex-wrap items-center justify-between gap-x-2 gap-y-1 rounded-ui-lg bg-ui-inset/35 px-2.5 py-1.5 text-[10.5px] font-semibold text-ui-muted transition hover:bg-ui-inset">
-            <span className="min-w-0 flex-[1_1_210px] truncate"><strong className="text-ui-text">직전 발표</strong> · {macroLabel(homePreviousRelease.label)} · 실제 {displayActual(homePreviousRelease) || "확인 중"}</span>
-            <span className="inline-flex shrink-0 items-center gap-2">
-              {homePreviousImpact ? (
-                <span className={`rounded px-1.5 py-0.5 font-black ${macroImpactBadgeClass(homePreviousImpact)}`} title={`${macroImpactLensLabel(market)} · ${homePreviousImpact.reason}`}>
-                  {macroImpactDisplayLabel(homePreviousImpact, market)}
-                </span>
-              ) : null}
-              <span className="text-ui-subtle">{homePreviousRelease.dateKst}</span>
-            </span>
-          </Link>
-        ) : null}
+        {previousReleaseSummary}
         {!homePriorityAware && calendarWarningText ? (
           <p className="rounded-ui bg-amber-400/[0.06] px-2.5 py-1.5 text-[10.5px] font-semibold leading-4 text-amber-200" role="status">
             {calendarWarningText}

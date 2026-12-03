@@ -1,0 +1,1 @@
+export function runEventCycle(input:{rpc:(name:string,payload:Record<string,unknown>)=>Promise<unknown>;replayEvent?:string|null}):Promise<{ok:boolean;sources:{source:string;status:string;items?:number}[];inbox:number;delivery:string;analysis:string}>;

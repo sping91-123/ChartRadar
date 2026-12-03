@@ -50,6 +50,7 @@ export interface PushAlertEvent {
     | "market_scout"
     | "watchlist"
     | "liquidation"
+    | "rapid_move"
     | "macro"
     | "global"
     | "global_momentum"
@@ -60,6 +61,13 @@ export interface PushAlertEvent {
   title: string;
   body: string;
   data: Record<string, string>;
+  // Server record only. Never attach this snapshot to the FCM data payload.
+  auditEvidence?: {
+    version: 1;
+    capturedAt: string;
+    source: "liquidation_inputs" | "scout_derived_inputs" | "macro_calendar" | "rapid_move_candles";
+    snapshot: Record<string, unknown>;
+  };
   score?: number;
   quality?: ScoutSetup["plan"]["quality"];
   symbol?: string;

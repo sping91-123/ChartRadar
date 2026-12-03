@@ -8,6 +8,8 @@ const securityHeaders = [
 ];
 
 const nextConfig = {
+  // The shared account shell imports this native SDK's bundler-only ES modules.
+  transpilePackages: ["@revenuecat/purchases-capacitor", "@revenuecat/purchases-typescript-internal-esm"],
   async redirects() {
     return [
       { source: "/crypto", destination: "/crypto/home", permanent: false },

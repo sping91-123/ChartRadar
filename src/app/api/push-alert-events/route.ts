@@ -3,9 +3,15 @@ import { fetchSupabaseUserOnServer, isSupabaseAdminConfigured, supabaseAdminRest
 import { rateLimit } from "@/lib/server/rateLimit";
 import { isUuid } from "@/lib/perpetualMonitor";
 import { newsImpactRuntimePolicy } from "@/lib/server/newsImpactMode";
+import { isRapidMoveEventKey } from "@/lib/rapidPriceMove";
+import { isLiquidationAlertKey } from "@/lib/liquidationAlert";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+
+function privateJson(body: unknown, init: { status?: number } = {}) {
+  return NextResponse.json(body, { ...init, headers: { "Cache-Control": "private, no-store, max-age=0", Vary: "Authorization" } });
+}
 
 interface PushAlertEventRow {
   id: string;
@@ -55,17 +61,22 @@ export async function GET(request: Request) {
     const user = await fetchSupabaseUserOnServer(accessToken);
     const url = new URL(request.url);
     const market = normalizeMarket(url.searchParams.get("market"));
+    const eventKey = url.searchParams.get("event");
+    if (eventKey !== null && !isRapidMoveEventKey(eventKey) && !isLiquidationAlertKey(eventKey)) return privateJson({ error: "알림 주소가 올바르지 않습니다." }, { status: 400 });
+    const eventRule = isLiquidationAlertKey(eventKey) ? "liquidation-pressure" : "rapid-price-move";
+    const eventFilter = eventKey ? `&event_key=eq.${encodeURIComponent(eventKey)}&rule_id=eq.${eventRule}` : "";
     const limit = normalizeLimit(url.searchParams.get("limit"));
+    const kindFilter = url.searchParams.get("kind") === "perpetual" ? "&rule_id=eq.perpetual_scenario" : "";
     const rows = await supabaseAdminRest<PushAlertEventRow[]>(
       `push_alert_events?select=id,market,rule_id,event_key,title,body,payload,sent_at,created_at,notification_kind,delivery_status,read_at&user_id=eq.${encodeURIComponent(
         user.id
-      )}&market=eq.${market}&order=sent_at.desc&limit=${limit}`
+      )}&market=eq.${market}${kindFilter}${eventFilter}&order=created_at.desc&limit=${eventKey ? 1 : limit}`
     );
 
     const events = newsImpactRuntimePolicy().expose
       ? rows
       : rows.filter((row) => row.notification_kind !== "news_impact" && row.rule_id !== "news-impact");
-    return NextResponse.json({ events, market });
+    return privateJson({ events, market });
   } catch (error) {
     console.error("[api/push-alert-events] error:", error);
     return NextResponse.json({ error: "알림 기록을 불러오지 못했습니다." }, { status: 500 });

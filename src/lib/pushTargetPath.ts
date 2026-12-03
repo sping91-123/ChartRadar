@@ -1,4 +1,6 @@
+import { isVenueAsset,eventRadarAssets } from "./eventRadar";
 // 앱 푸시 알림 데이터에서 안전한 내부 이동 경로를 결정합니다.
+import { isLiquidationAlertKey } from "./liquidationAlert";
 export type PushTargetData = Record<string, unknown>;
 
 const allowedPushTargetPaths = new Set([
@@ -54,8 +56,8 @@ export function perpetualAlertContextFromPushData(data: PushTargetData): Perpetu
 function perpetualSnapshotTarget(data: PushTargetData) {
   const context = perpetualAlertContextFromPushData(data);
   if (!context) return null;
-  const { asset, snapshotId } = context;
-  const params = new URLSearchParams({ asset, snapshot: snapshotId, source: "alert" });
+  const { asset, snapshotId, monitorId } = context;
+  const params = new URLSearchParams({ asset, snapshot: snapshotId, source: "alert", monitor: monitorId });
   return `/crypto/perpetual?${params.toString()}`;
 }
 
@@ -127,6 +129,31 @@ function routeFromPushMetadata(data: PushTargetData) {
 
 export function resolvePushTargetPath(data: PushTargetData | null | undefined) {
   const payload = data ?? {};
+  if (normalizedValue(payload.type) === "event_radar") {
+    const id = stringValue(payload.eventId);
+    const asset = stringValue(payload.asset).toLowerCase();
+    if (isUuid(id) && eventRadarAssets.some(a=>a.scope==="stocks" && a.id===asset)) return "/?event="+id+"&asset="+asset;
+    return isUuid(id) ? "/crypto/news?feed=events&event=" + id + (eventRadarAssets.some(c=>c.scope==="crypto" && c.id===asset) || isVenueAsset(asset) ? "&asset=" + asset : "") : "/alerts";
+  }
+  if (normalizedValue(payload.destination) === "liquidation_alert") {
+    return isLiquidationAlertKey(payload.event_key)
+      ? "/crypto/liquidation-alert?event=" + encodeURIComponent(payload.event_key)
+      : "/crypto/alertlist";
+  }
+  if (normalizedValue(payload.destination) === "rapid_price_move" || normalizedValue(payload.type) === "rapid_price_move") {
+    return typeof payload.event_key === "string" && /^rapid-price-move:(BTCUSDT|ETHUSDT):(up|down):\d{10}$/.test(payload.event_key)
+      ? `/crypto/price-alert?event=${encodeURIComponent(payload.event_key)}`
+      : "/crypto/alertlist";
+  }
+  if (normalizedValue(payload.destination) === "crypto_scout" && normalizedValue(payload.type) === "radar_grade" && normalizedValue(payload.market) === "crypto") {
+    const symbol = normalizedSymbol(payload.symbol);
+    const timeframe = stringValue(payload.timeframe);
+    if (/^[A-Z0-9]{2,30}USDT\.P$/.test(symbol) && !isCryptoMajorSymbol(symbol) && ["15m", "1h", "4h", "1d"].includes(timeframe)) {
+      const params = new URLSearchParams({ symbol, timeframe, source: "alert" });
+      return `/crypto/perpetual/alts?${params.toString()}`;
+    }
+    return "/alts";
+  }
   const newsTarget = newsImpactTarget(payload);
   if (newsTarget) return newsTarget;
   const perpetualTarget = perpetualSnapshotTarget(payload);
@@ -135,6 +162,7 @@ export function resolvePushTargetPath(data: PushTargetData | null | undefined) {
     return "/alerts";
   }
   const explicitTargetPath = sanitizePushTargetPath(payload.targetPath);
+  if (normalizedValue(payload.type) === "push_test" && normalizedValue(payload.kind) === "default") return "/alerts";
   if (explicitTargetPath && explicitTargetPath !== "/alerts") return explicitTargetPath;
 
   const metadataTargetPath = routeFromPushMetadata(payload);

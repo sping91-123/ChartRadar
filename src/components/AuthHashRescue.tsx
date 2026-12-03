@@ -9,7 +9,8 @@ const skipSplashAfterAuthKey = "chartRadar.skipSplashAfterAuth.v1";
 
 export function AuthHashRescue() {
   useEffect(() => {
-    if (!window.location.hash.includes("access_token=")) return;
+    // The callback page owns its explicit returnTo, including when the storage value is absent or stale.
+    if (window.location.pathname.replace(/\/$/, "") === "/auth/callback" || !window.location.hash.includes("access_token=")) return;
 
     const session = parseSessionFromHash(window.location.hash);
     if (!session) return;

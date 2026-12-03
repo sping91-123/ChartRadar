@@ -1,6 +1,6 @@
 // Android 앱 푸시 권한, FCM 토큰, 서버 동기화를 관리합니다.
-import { Capacitor } from "@capacitor/core";
-import { getActiveSupabaseSession } from "@/lib/supabase";
+import { Capacitor, registerPlugin } from "@capacitor/core";
+import { getActiveSupabaseSession, getSupabaseSession } from "@/lib/supabase";
 import { resolvePushTargetPath } from "@/lib/pushTargetPath";
 import { rememberPerpetualAlertContext } from "@/lib/perpetualAlertContext";
 import type { PushTestKind } from "@/lib/pushTestMessages";
@@ -24,6 +24,8 @@ export interface AppPushDeviceState {
   platform: AppPushPlatform | "web";
   permission: AppPushPermission;
   token: string | null;
+  ownerId?: string | null;
+  radarBinding?: string;
   markets: AppPushMarket[];
   synced: boolean;
   registrationStage: AppPushRegistrationStage;
@@ -31,12 +33,16 @@ export interface AppPushDeviceState {
   updatedAt: string | null;
   lastError: string | null;
   lastNotificationTitle: string | null;
+  lastReceiptAt?: string | null;
 }
 
 export interface AppPushPreferences {
   market: AppPushMarket;
   ruleIds: string[];
   presets?: SetupAlertPreset[];
+  /** Register a newly created monitor without replacing alert-rule choices. */
+  preserveRuleIds?: boolean;
+  allEventMarkets?: boolean;
 }
 
 const appPushStorageKey = "chartRadar.appPush.device.v1";
@@ -51,6 +57,15 @@ const activeAppPushStages = new Set<AppPushRegistrationStage>([
 const appPushTimeoutMessage = "앱 푸시 연결이 완료되지 않았습니다. 앱을 다시 실행하거나 알림 권한을 확인해 주세요.";
 export const radarPushChannelId = "radar-alerts";
 let pushListenersRegistered = false;
+let registrationGeneration = 0;
+let detaching = false;
+const pushGate=registerPlugin<{setReceiving(options:{enabled:boolean;binding?:string}):Promise<void>}>("PushDeliveryGate");
+const retiredTokenKey="chartRadar.appPush.retiredFingerprint";
+async function tokenFingerprint(value:string) {
+  const digest=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,"0")).join("");
+}
+const activeTokenWrites = new Set<Promise<Response>>();
 
 interface PushNotificationActionEvent {
   data?: Record<string, unknown> | null;
@@ -139,6 +154,7 @@ export function readAppPushState(): AppPushDeviceState {
     const raw = window.localStorage.getItem(appPushStorageKey);
     if (!raw) return emptyAppPushState();
     const parsed = JSON.parse(raw) as Partial<AppPushDeviceState>;
+    if (parsed.ownerId && parsed.ownerId!==getSupabaseSession()?.userId) return emptyAppPushState();
     if (!isAndroidApp) {
       return {
         ...emptyAppPushState(),
@@ -341,14 +357,14 @@ async function waitForPushRegistration(PushNotifications: PushNotificationsPlugi
   });
 }
 
-async function syncTokenToServer(token: string, preferences: AppPushPreferences) {
+async function syncTokenToServer(token: string, preferences: AppPushPreferences, owner: string | undefined, generation: number) {
   const session = await getActiveSupabaseSession();
-  if (!session?.accessToken) {
+  if (!owner || session?.userId!==owner || !session.accessToken || generation!==registrationGeneration) {
     return { synced: false, error: "로그인 후 앱 푸시 알림을 계정에 연결할 수 있습니다.", markets: readAppPushState().markets };
   }
 
-  const response = await fetch("/api/push-tokens", {
-    method: "POST",
+  const write = fetch("/api/push-tokens", {
+    method: "POST", signal: AbortSignal.timeout(9000),
     headers: {
       Authorization: `Bearer ${session.accessToken}`,
       "Content-Type": "application/json"
@@ -357,20 +373,23 @@ async function syncTokenToServer(token: string, preferences: AppPushPreferences)
       token,
       platform: "android",
       appId: "com.staronlabs.chartradar",
-      markets: [preferences.market],
+      markets: preferences.allEventMarkets ? ["crypto","stocks"] : [preferences.market],
       ruleIds: preferences.ruleIds,
-      presets: preferences.presets ?? [],
+      ...(preferences.preserveRuleIds ? {} : { presets: preferences.presets ?? [] }),
+      preserveRuleIds: preferences.preserveRuleIds === true,
       enabled: true
     })
   });
 
+  activeTokenWrites.add(write);
+  const response=await write.finally(()=>activeTokenWrites.delete(write));
   if (!response.ok) {
     const payload = (await response.json().catch(() => ({}))) as { error?: string };
     return { synced: false, error: payload.error ?? "앱 푸시 알림 연결에 실패했습니다.", markets: readAppPushState().markets };
   }
 
-  const payload = (await response.json().catch(() => ({}))) as { markets?: unknown };
-  return { synced: true, error: null, markets: normalizeAppPushMarkets(payload.markets) };
+  const payload = (await response.json().catch(() => ({}))) as { markets?: unknown;radarBinding?:string };
+  return { synced: true, binding:payload.radarBinding, error: null, markets: normalizeAppPushMarkets(payload.markets) };
 }
 
 async function ensureRadarPushChannel() {
@@ -380,7 +399,7 @@ async function ensureRadarPushChannel() {
 
   await PushNotifications.createChannel({
     id: radarPushChannelId,
-    name: "Chart Radar Alerts",
+    name: "차트 레이더 알림",
     description: "레이더 조건, 뉴스, 시장 변화 알림",
     importance: 4,
     visibility: 1,
@@ -391,6 +410,8 @@ async function ensureRadarPushChannel() {
 }
 
 export async function registerAndroidAppPush(preferences: AppPushPreferences) {
+  if (detaching) return readAppPushState();
+  const owner=getSupabaseSession()?.userId, generation=registrationGeneration;
   let currentStage: AppPushRegistrationStage = "checking_permission";
   try {
     writeAndroidAppPushStage("checking_permission");
@@ -425,13 +446,20 @@ export async function registerAndroidAppPush(preferences: AppPushPreferences) {
     }
 
     currentStage = "registering_device";
-    writeAndroidAppPushStage("registering_device", { permission: "granted", synced: false, token: null });
+    writeAndroidAppPushStage("registering_device", { permission: "granted", synced: false });
     await withAppPushTimeout(ensureRadarPushChannel(), "registering_device");
     const token = await waitForPushRegistration(PushNotifications);
 
+    if (owner!==getSupabaseSession()?.userId || generation!==registrationGeneration) return readAppPushState();
+    const retired=localStorage.getItem(retiredTokenKey);
+    if (retired && retired===await tokenFingerprint(token)) {
+      await PushNotifications.unregister();
+      throw new Error("이전 계정 기기 등록을 해제 중입니다. 잠시 후 다시 연결해 주세요.");
+    }
     currentStage = "saving_token";
-    writeAndroidAppPushStage("saving_token", { permission: "granted", token, synced: false });
-    const syncResult = await withAppPushTimeout(syncTokenToServer(token, preferences), "saving_token");
+    writeAndroidAppPushStage("saving_token", { permission: "granted", token, ownerId:owner, synced: false });
+    const syncResult = await withAppPushTimeout(syncTokenToServer(token, preferences, owner, generation), "saving_token");
+    if (owner!==getSupabaseSession()?.userId || generation!==registrationGeneration) return readAppPushState();
     if (!syncResult.synced) {
       return writeAndroidAppPushStage("failed", {
         permission: "granted",
@@ -442,9 +470,16 @@ export async function registerAndroidAppPush(preferences: AppPushPreferences) {
       });
     }
 
+    if (Capacitor.isPluginAvailable("PushDeliveryGate")) {
+      if (!syncResult.binding) throw new Error("기기 등록을 다시 확인해 주세요.");
+      await pushGate.setReceiving({enabled:true,binding:syncResult.binding});
+    }
+    if (generation!==registrationGeneration) return readAppPushState();
+    localStorage.removeItem(retiredTokenKey);
     return writeAndroidAppPushStage("enabled", {
       permission: "granted",
       token,
+      radarBinding:syncResult.binding,
       markets: syncResult.markets.length > 0 ? syncResult.markets : mergeAppPushMarkets(readAppPushState().markets, preferences.market),
       synced: true,
       lastFailureStage: null,
@@ -452,6 +487,7 @@ export async function registerAndroidAppPush(preferences: AppPushPreferences) {
       lastNotificationTitle: readAppPushState().lastNotificationTitle
     });
   } catch (error) {
+    if (owner!==getSupabaseSession()?.userId || generation!==registrationGeneration) return readAppPushState();
     console.warn("[app-push] registration failed", { stage: currentStage, error });
     return writeAndroidAppPushStage("failed", {
       synced: false,
@@ -466,10 +502,15 @@ export async function syncAndroidAppPushPreferences(preferences: AppPushPreferen
   const state = readAppPushState();
   if (!state.supported || !state.token || state.permission !== "granted") return state;
 
-  const syncResult = await syncTokenToServer(state.token, preferences);
+  const owner=state.ownerId, generation=registrationGeneration;
+  if (!owner || owner!==getSupabaseSession()?.userId) return emptyAppPushState();
+  const syncResult = await syncTokenToServer(state.token, preferences, owner, generation);
+  if (owner!==getSupabaseSession()?.userId || generation!==registrationGeneration) return readAppPushState();
+  if (syncResult.synced && syncResult.binding && Capacitor.isPluginAvailable("PushDeliveryGate")) await pushGate.setReceiving({enabled:true,binding:syncResult.binding});
   return writeAppPushState({
     ...state,
     synced: syncResult.synced,
+    radarBinding:syncResult.synced?syncResult.binding:state.radarBinding,
     markets: syncResult.synced ? (syncResult.markets.length > 0 ? syncResult.markets : mergeAppPushMarkets(state.markets, preferences.market)) : state.markets,
     registrationStage: syncResult.synced ? "enabled" : "failed",
     lastFailureStage: syncResult.synced ? null : "saving_token",
@@ -478,6 +519,47 @@ export async function syncAndroidAppPushPreferences(preferences: AppPushPreferen
   });
 }
 
+if (typeof window!=="undefined" && isAndroidNativeApp()) {
+  window.addEventListener("chartRadar.pushSessionOwner",event=>{
+    const raw=window.localStorage.getItem(appPushStorageKey);
+    if (!raw) return;
+    let registration:Partial<AppPushDeviceState>;
+    try {registration=JSON.parse(raw);} catch {return;}
+    const owner=(event as CustomEvent<string|null>).detail;
+    if (registration.ownerId && owner!==registration.ownerId) {
+      registrationGeneration++;
+      localStorage.removeItem("chartRadar.eventReceiptQueue.v1");
+      if (Capacitor.isPluginAvailable("PushDeliveryGate")) void pushGate.setReceiving({enabled:false}).catch(()=>{});
+      writeAppPushState(emptyAppPushState());
+    }
+  });
+}
+export async function detachAndroidPushForLogout(accessToken:string) {
+  if (!isAndroidNativeApp()) return;
+  detaching=true;
+  registrationGeneration++;
+  try {
+    const state=readAppPushState();
+    const hasGate=Capacitor.isPluginAvailable("PushDeliveryGate");
+    if (hasGate) await pushGate.setReceiving({enabled:false});
+    await Promise.allSettled(Array.from(activeTokenWrites));
+    const native=await loadPushNotifications();
+    if (state.token && accessToken) {
+      try {
+        const response=await fetch("/api/push-tokens",{method:"DELETE",signal:AbortSignal.timeout(5000),
+          headers:{Authorization:"Bearer "+accessToken,"Content-Type":"application/json"},
+          body:JSON.stringify({platform:"android",token:state.token})});
+        if (!response.ok) throw new Error("push_unregister_failed");
+      } catch (error) {
+        if (!hasGate) throw error;
+        localStorage.setItem(retiredTokenKey,await tokenFingerprint(state.token));
+      }
+    }
+    if (native) await Promise.allSettled([native.plugin.unregister(),native.plugin.removeAllDeliveredNotifications()]);
+    localStorage.removeItem(receiptQueueKey);
+    writeAppPushState(emptyAppPushState());
+  } finally {detaching=false;}
+}
 export async function disableAndroidAppPush() {
   if (!isAndroidNativeApp()) {
     return writeAppPushState({
@@ -532,12 +614,48 @@ export async function sendAndroidAppPushTest(kind: PushTestKind = "default") {
       Authorization: `Bearer ${session.accessToken}`,
       "Content-Type": "application/json"
     },
-    body: JSON.stringify({ kind })
+    body: JSON.stringify({ kind, token: readAppPushState().token })
   });
 
   const payload = (await response.json().catch(() => ({}))) as { error?: string };
   if (!response.ok) throw new Error(payload.error ?? "테스트 알림 발송에 실패했습니다.");
   return payload;
+}
+
+const receiptQueueKey="chartRadar.eventReceiptQueue.v1";
+type Receipt={id:string;receipt:string;owner:string;kind:"received"|"opened";observedAt:string};
+function receipts():Receipt[] {
+  try {
+    const rows:Receipt[]=JSON.parse(localStorage.getItem(receiptQueueKey)??"[]");
+    return rows.filter(row=>row && Date.now()-Date.parse(row.observedAt)<7*86400000).slice(-32);
+  } catch {return [];}
+}
+let flushing:Promise<void>|null=null;
+function flushReceipts() {
+  if (!flushing) flushing=(async()=>{
+    const session=await getActiveSupabaseSession();
+    if (!session?.userId) return;
+    for (const row of receipts().filter(item=>item.owner===session.userId)) {
+      if (session.userId!==getSupabaseSession()?.userId) return;
+      const response=await fetch("/api/event-alert-receipt",{method:"POST",keepalive:true,signal:AbortSignal.timeout(4000),
+        headers:{Authorization:"Bearer "+session.accessToken,"Content-Type":"application/json"},
+        body:JSON.stringify({id:row.id,receipt:row.receipt,kind:row.kind,observedAt:row.observedAt})});
+      if (!response.ok && ![400,404].includes(response.status)) return;
+      localStorage.setItem(receiptQueueKey,JSON.stringify(receipts().filter(item=>item.id!==row.id || item.kind!==row.kind || item.owner!==row.owner)));
+    }
+  })().catch(()=>{}).finally(()=>{flushing=null;});
+  return flushing;
+}
+async function acknowledgeRadarNotice(data: Record<string, unknown> | undefined, kind: "received" | "opened") {
+  if (!data || data.type !== "event_radar" || typeof data.noticeId !== "string" || typeof data.receipt !== "string") return;
+  const owner=getSupabaseSession()?.userId;
+  if (!owner || readAppPushState().ownerId!==owner) return;
+  const rows=receipts().filter(row=>row.owner===owner);
+  if (!rows.some(row=>row.id===data.noticeId && row.kind===kind)) {
+    rows.push({id:data.noticeId,receipt:data.receipt,kind,owner,observedAt:new Date().toISOString()});
+    localStorage.setItem(receiptQueueKey,JSON.stringify(rows.slice(-32)));
+  }
+  await flushReceipts();
 }
 
 export async function registerAppPushListeners() {
@@ -546,17 +664,27 @@ export async function registerAppPushListeners() {
   if (!PushNotifications) return;
   if (pushListenersRegistered) return;
   pushListenersRegistered = true;
+  const flush=()=>{void flushReceipts();};
+  window.addEventListener("online",flush);
+  window.addEventListener("focus",flush);
+  flush();
 
   await PushNotifications.addListener("pushNotificationReceived", (notification) => {
+    if (notification.data?.type==="event_radar" && (!readAppPushState().radarBinding || notification.data.binding!==readAppPushState().radarBinding)) return;
+    void acknowledgeRadarNotice(notification.data, "received");
     writeAppPushState({
       ...readAppPushState(),
-      lastNotificationTitle: notification.title ?? "Chart Radar 앱 푸시",
+      lastNotificationTitle: notification.title ?? "차트 레이더 앱 알림",
+      lastReceiptAt: new Date().toISOString(),
       updatedAt: new Date().toISOString()
     });
   });
 
-  await PushNotifications.addListener("pushNotificationActionPerformed", (event) => {
+  await PushNotifications.addListener("pushNotificationActionPerformed", async (event) => {
     const pushData = pushActionData(event as PushNotificationActionEvent);
+    if (pushData?.type==="event_radar" && (!readAppPushState().radarBinding || pushData.binding!==readAppPushState().radarBinding)) return;
+    if (pushData?.type==="event_radar") await Promise.race([acknowledgeRadarNotice(pushData,"opened"), new Promise(resolve=>setTimeout(resolve,1500))]);
+    writeAppPushState({ ...readAppPushState(), lastReceiptAt: new Date().toISOString() });
     rememberPerpetualAlertContext(pushData);
     const targetPath = resolvePushTargetPath(pushData);
     console.info("[app-push] notification action performed", {

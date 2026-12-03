@@ -3,9 +3,9 @@
 
 import Link from "next/link";
 import { useState } from "react";
-import { ArrowLeft, CheckCircle2, Crown, LogIn, LogOut, ShieldCheck, Trash2, UserCircle, UserPlus } from "lucide-react";
+import { ArrowLeft, CheckCircle2, Crown, Link2, LogIn, LogOut, ShieldCheck, Trash2, UserCircle, UserPlus } from "lucide-react";
 import { AppFooter } from "@/components/AppFooter";
-import { Header } from "@/components/Header";
+import { EventWorkspaceFrame } from "@/components/news/EventWorkspaceFrame";
 import { getEntitlementLabel, hasAnyPaidEntitlement, hasMarketEntitlement } from "@/lib/billing";
 import { useSupabaseAuth } from "@/lib/useSupabaseAuth";
 
@@ -101,7 +101,7 @@ function AccountPlanSection({
         <MarketAccessRow
           label="Coin Pro 권한"
           isOpen={hasCryptoAccess}
-          description="Coin Pro에서는 코인 홈, 현물, 선물 화면의 세부 근거, 확인할 가격, 해석을 다시 볼 조건을 확인합니다."
+          description="Coin Pro에서는 Basic의 첫 판단 기준에 더해 추가 강화·무효화 기준, 세부 근거와 알림을 확인합니다."
         />
         <MarketAccessRow
           label="Global Pro 권한"
@@ -121,6 +121,7 @@ function AccountPlanSection({
 
 export default function AccountPage() {
   const { user, profile, isLoading, signOut } = useSupabaseAuth();
+  const [logoutError,setLogoutError]=useState(false);
   const [confirmedDeleteGuide, setConfirmedDeleteGuide] = useState(false);
   const plan = profile?.plan ?? "free";
   const isPaid = hasAnyPaidEntitlement(plan);
@@ -141,14 +142,16 @@ export default function AccountPage() {
     null;
 
   function handleSignOut() {
-    signOut();
+    setLogoutError(false);
+    void signOut().catch(()=>setLogoutError(true));
     setConfirmedDeleteGuide(false);
   }
 
   return (
-    <main className="min-h-screen px-4 pb-10">
-      <div className="mx-auto flex w-full max-w-4xl flex-col gap-5">
-        <Header />
+    <EventWorkspaceFrame view="settings">
+      <div className="mx-auto flex w-full max-w-4xl flex-col gap-5 px-4 pt-4">
+
+        {logoutError && <p role="alert">기기 알림 연결을 해제하려면 네트워크를 확인하고 다시 시도해 주세요.</p>}
         <Link href="/" className="inline-flex w-fit items-center gap-2 text-sm font-bold text-slate-400 hover:text-white">
           <ArrowLeft size={16} aria-hidden />
           홈으로 돌아가기
@@ -178,7 +181,7 @@ export default function AccountPage() {
                   <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                     <div className="min-w-0">
                       <p className="text-xs font-bold text-cyan-200">로그인됨</p>
-                      <p className="mt-1 truncate text-lg font-black text-white">{displayName ?? "Chart Radar 회원"}</p>
+                      <p className="mt-1 truncate text-lg font-black text-white">{displayName ?? "차트 레이더 회원"}</p>
                       {email ? <p className="mt-1 truncate text-sm text-slate-300">{email}</p> : null}
                     </div>
                     <button
@@ -207,6 +210,30 @@ export default function AccountPage() {
                   hasCryptoAccess={hasCryptoAccess}
                   hasGlobalAccess={hasGlobalAccess}
                 />
+                <section className="border-y border-cyan-300/20 py-4">
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="text-sm font-black text-white">거래소 API 복기</p>
+                        <span className="rounded-full border border-cyan-300/30 bg-cyan-300/10 px-2 py-0.5 text-[10px] font-black text-cyan-100">
+                          Coin Pro
+                        </span>
+                      </div>
+                      <p className="mt-1 text-xs leading-5 text-slate-400 [word-break:keep-all]">
+                        {hasCryptoAccess
+                          ? "읽기 전용 USDT 선물 체결과 수수료·펀딩 이력을 연결하고 거래별 복기를 확인합니다."
+                          : "거래소 API 자동 복기는 코인 권한이 포함된 유료 플랜에서만 이용할 수 있습니다. 직접 복기는 무료로 계속 사용할 수 있습니다."}
+                      </p>
+                    </div>
+                    <Link
+                      href={hasCryptoAccess ? "/account/exchanges" : "/pro?market=crypto&source=exchange-journal"}
+                      className="inline-flex min-h-10 shrink-0 items-center justify-center gap-2 rounded-xl border border-cyan-300/35 bg-cyan-300/10 px-4 py-2 text-sm font-black text-cyan-100 transition hover:border-cyan-300/60"
+                    >
+                      <Link2 size={16} aria-hidden />
+                      {hasCryptoAccess ? "거래소 연결 관리" : "Coin Pro 보기"}
+                    </Link>
+                  </div>
+                </section>
                 {isAdmin ? (
                   <section className="border-y border-amber-300/25 bg-amber-300/10 py-4">
                     <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -302,6 +329,6 @@ export default function AccountPage() {
 
         <AppFooter />
       </div>
-    </main>
+    </EventWorkspaceFrame>
   );
 }

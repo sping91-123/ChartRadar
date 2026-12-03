@@ -284,13 +284,17 @@ create table if not exists public.product_events (
   event_id uuid primary key,
   event_name text not null check (event_name in (
     'home_snapshot_viewed', 'home_perpetual_opened', 'perpetual_snapshot_viewed',
-    'pro_gate_viewed', 'monitor_created', 'monitor_failed', 'scenario_triggered',
-    'scenario_opened', 'journal_saved', 'paywall_viewed', 'purchase_started',
-    'purchase_failed', 'purchase_cancelled', 'entitlement_activated'
+    'pro_gate_viewed', 'pro_cta_clicked', 'monitor_created', 'monitor_failed', 'scenario_triggered',
+    'scenario_opened', 'journal_saved', 'paywall_viewed', 'auth_started', 'auth_completed',
+    'store_opened', 'purchase_started', 'store_purchase_succeeded', 'entitlement_sync_pending',
+    'purchase_failed', 'purchase_cancelled', 'entitlement_activated', 'verified_trial_started',
+    'trial_converted', 'subscription_cancelled', 'subscription_expired'
   )),
   event_source text not null check (event_source in ('client', 'server')),
   user_id uuid references auth.users(id) on delete cascade,
   anonymous_id_hash text,
+  funnel_session_hash text check (funnel_session_hash is null or funnel_session_hash ~ '^[0-9a-f]{64}$'),
+  traffic_class text not null default 'user' check (traffic_class in ('user', 'internal')),
   surface text not null,
   asset text check (asset in ('btc', 'eth')),
   snapshot_id uuid references public.perpetual_decision_snapshots(id) on delete set null,
@@ -311,6 +315,70 @@ create index if not exists product_events_snapshot_idx
 on public.product_events(snapshot_id) where snapshot_id is not null;
 create index if not exists product_events_monitor_idx
 on public.product_events(monitor_id) where monitor_id is not null;
+create index if not exists product_events_funnel_session_idx
+on public.product_events(funnel_session_hash, occurred_at) where funnel_session_hash is not null;
+create index if not exists product_events_traffic_funnel_idx
+on public.product_events(traffic_class, event_name, occurred_at desc);
+
+create table if not exists public.product_purchase_attributions (
+  provider text not null,
+  provider_order_id text not null,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  plan_id text not null,
+  attribution_id uuid not null,
+  funnel_session_hash text,
+  traffic_class text not null default 'user',
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  expires_at timestamptz not null default (now() + interval '45 days'),
+  primary key (provider, provider_order_id),
+  check (provider ~ '^[a-z][a-z0-9_]{1,31}$'),
+  check (plan_id ~ '^[a-z][a-z0-9_]{1,63}$'),
+  check (funnel_session_hash is null or funnel_session_hash ~ '^[0-9a-f]{64}$'),
+  check (traffic_class in ('user', 'internal'))
+);
+
+create index if not exists product_purchase_attributions_user_idx
+on public.product_purchase_attributions(user_id, provider, updated_at desc);
+
+create or replace function public.mark_coin_pro_v2_internal_events(
+  p_event_ids uuid[],
+  p_expected_count integer default 12
+)
+returns integer
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+declare
+  v_unique_count integer;
+  v_existing_count integer;
+  v_updated_count integer;
+begin
+  if p_expected_count <> 12 then
+    raise exception 'coin_pro_v2_internal_event_count_must_be_12';
+  end if;
+
+  select count(distinct event_id) into v_unique_count
+  from unnest(coalesce(p_event_ids, array[]::uuid[])) as ids(event_id);
+  if v_unique_count <> p_expected_count then
+    raise exception 'expected_%_unique_event_ids_received_%', p_expected_count, v_unique_count;
+  end if;
+
+  select count(*) into v_existing_count
+  from public.product_events
+  where event_id = any(p_event_ids);
+  if v_existing_count <> p_expected_count then
+    raise exception 'expected_%_existing_events_found_%', p_expected_count, v_existing_count;
+  end if;
+
+  update public.product_events
+  set traffic_class = 'internal'
+  where event_id = any(p_event_ids);
+  get diagnostics v_updated_count = row_count;
+  return v_updated_count;
+end;
+$$;
 
 alter table public.journals
   add column if not exists decision_snapshot_id uuid references public.perpetual_decision_snapshots(id) on delete set null,
@@ -493,6 +561,7 @@ alter table public.perpetual_decision_snapshots enable row level security;
 alter table public.perpetual_scenario_monitors enable row level security;
 alter table public.perpetual_decision_outcomes enable row level security;
 alter table public.product_events enable row level security;
+alter table public.product_purchase_attributions enable row level security;
 alter table public.macro_events enable row level security;
 alter table public.macro_sync_runs enable row level security;
 
@@ -644,10 +713,12 @@ revoke all privileges on table public.perpetual_decision_snapshots from public, 
 revoke all privileges on table public.perpetual_scenario_monitors from public, anon, authenticated;
 revoke all privileges on table public.perpetual_decision_outcomes from public, anon, authenticated;
 revoke all privileges on table public.product_events from public, anon, authenticated;
+revoke all privileges on table public.product_purchase_attributions from public, anon, authenticated;
 revoke all privileges on table public.perpetual_decision_snapshots from service_role;
 revoke all privileges on table public.perpetual_scenario_monitors from service_role;
 revoke all privileges on table public.perpetual_decision_outcomes from service_role;
 revoke all privileges on table public.product_events from service_role;
+revoke all privileges on table public.product_purchase_attributions from service_role;
 revoke all privileges on table public.push_alert_events from service_role;
 revoke all privileges on table public.journals from service_role;
 revoke all privileges on table public.profiles from service_role;
@@ -656,6 +727,9 @@ grant select, insert, update, delete on table public.perpetual_decision_snapshot
 grant select, insert, update, delete on table public.perpetual_scenario_monitors to service_role;
 grant select, insert, update, delete on table public.perpetual_decision_outcomes to service_role;
 grant select, insert, update, delete on table public.product_events to service_role;
+grant select, insert, update, delete on table public.product_purchase_attributions to service_role;
+revoke all on function public.mark_coin_pro_v2_internal_events(uuid[], integer) from public, anon, authenticated;
+grant execute on function public.mark_coin_pro_v2_internal_events(uuid[], integer) to service_role;
 revoke all privileges on table public.push_alert_events from public, anon, authenticated;
 grant select on table public.push_alert_events to authenticated;
 grant select, insert, update, delete on table public.push_alert_events to service_role;
@@ -1109,17 +1183,34 @@ as $$
 declare
   v_expired integer := 0;
 begin
-  with expired as (
-    update public.perpetual_scenario_monitors
+  with candidates as (
+    select monitor.id,
+           case
+             when monitor.expires_at <= now() then 'monitor_expired'
+             else 'engine_version_changed'
+           end as reason
+    from public.perpetual_scenario_monitors monitor
+    left join public.perpetual_decision_snapshots snapshot on snapshot.id = monitor.snapshot_id
+    where monitor.status in ('active', 'paused', 'paused_entitlement')
+      and (
+        monitor.expires_at <= now()
+        or (
+          nullif(trim(coalesce(p_evaluator_version, '')), '') is not null
+          and snapshot.engine_version is distinct from left(trim(p_evaluator_version), 80)
+        )
+      )
+  ), expired as (
+    update public.perpetual_scenario_monitors monitor
     set status = 'expired', last_evaluated_at = now(), updated_at = now()
-    where status in ('active', 'paused', 'paused_entitlement') and expires_at <= now()
-    returning snapshot_id, condition_id
+    from candidates
+    where monitor.id = candidates.id
+    returning monitor.snapshot_id, monitor.condition_id, candidates.reason
   ), recorded as (
     insert into public.perpetual_decision_outcomes (
       snapshot_id, condition_id, outcome, evaluator_version, evaluated_at, evidence
     )
     select snapshot_id, condition_id, 'expired', left(coalesce(p_evaluator_version, 'unknown'), 80), now(),
-           jsonb_build_object('reason', 'monitor_expired')
+           jsonb_build_object('reason', reason)
     from expired
     on conflict (snapshot_id, condition_id, outcome) do nothing
     returning 1
@@ -1171,14 +1262,17 @@ set search_path = ''
 as $$
 declare
   v_events integer := 0;
+  v_attributions integer := 0;
   v_snapshots integer := 0;
 begin
   delete from public.product_events where occurred_at < now() - interval '90 days';
   get diagnostics v_events = row_count;
+  delete from public.product_purchase_attributions where expires_at <= now();
+  get diagnostics v_attributions = row_count;
   delete from public.perpetual_decision_snapshots snapshot
   where snapshot.generated_at < now() - interval '30 days';
   get diagnostics v_snapshots = row_count;
-  return jsonb_build_object('product_events', v_events, 'snapshots', v_snapshots);
+  return jsonb_build_object('product_events', v_events, 'purchase_attributions', v_attributions, 'snapshots', v_snapshots);
 end
 $$;
 
@@ -1195,7 +1289,7 @@ declare
 begin
   foreach v_table_name in array array[
     'journals', 'push_alert_events', 'push_alert_presets', 'push_tokens',
-    'product_events', 'perpetual_scenario_monitors', 'subscriptions', 'oauth_provider_credentials'
+    'product_events', 'product_purchase_attributions', 'perpetual_scenario_monitors', 'subscriptions', 'oauth_provider_credentials'
   ]
   loop
     if to_regclass('public.' || v_table_name) is not null
@@ -1528,9 +1622,11 @@ alter table public.journals add constraint journals_source_check
 alter table public.product_events drop constraint if exists product_events_event_name_check;
 alter table public.product_events add constraint product_events_event_name_check check (event_name in (
   'home_snapshot_viewed', 'home_perpetual_opened', 'perpetual_snapshot_viewed',
-  'pro_gate_viewed', 'monitor_created', 'monitor_failed', 'scenario_triggered',
-  'scenario_opened', 'journal_saved', 'paywall_viewed', 'purchase_started',
-  'purchase_failed', 'purchase_cancelled', 'entitlement_activated',
+  'pro_gate_viewed', 'pro_cta_clicked', 'monitor_created', 'monitor_failed', 'scenario_triggered',
+  'scenario_opened', 'journal_saved', 'paywall_viewed', 'auth_started', 'auth_completed',
+  'store_opened', 'purchase_started', 'store_purchase_succeeded', 'entitlement_sync_pending',
+  'purchase_failed', 'purchase_cancelled', 'entitlement_activated', 'verified_trial_started',
+  'trial_converted', 'subscription_cancelled', 'subscription_expired',
   'news_impact_viewed', 'news_source_opened', 'news_to_market_opened',
   'news_alert_opted_in', 'news_alert_opened', 'news_journal_saved'
 ));
@@ -3197,3 +3293,6384 @@ on conflict (source_id) do update set
     else excluded.allowed_hosts
   end,
   updated_at = pg_catalog.now();
+
+
+-- Exchange trade journal v1 canonical mirror.
+create table if not exists public.exchange_connections (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  provider text not null check (provider in ('okx', 'bybit', 'bitget', 'bingx', 'lbank')),
+  product text not null default 'usdt_perpetual' check (product = 'usdt_perpetual'),
+  label text not null default '',
+  account_uid_hash text not null check (length(account_uid_hash) = 64),
+  account_mode text not null default 'unknown',
+  position_mode text not null default 'unknown' check (position_mode in ('one_way', 'hedge', 'unknown')),
+  status text not null default 'syncing' check (
+    status in (
+      'syncing', 'ready', 'partial', 'permission_changed', 'ip_mismatch',
+      'rate_limited', 'provider_unavailable', 'disconnected'
+    )
+  ),
+  masked_api_key text not null,
+  permission_summary jsonb not null default '{}'::jsonb,
+  ip_whitelist text[] not null default array[]::text[],
+  history_days integer not null default 30 check (history_days in (30, 90)),
+  first_sync_from timestamptz not null,
+  flat_baseline_at timestamptz not null,
+  baseline_open_symbols text[] not null default array[]::text[],
+  symbol_flat_baselines jsonb not null default '{}'::jsonb
+    check (jsonb_typeof(symbol_flat_baselines) = 'object'),
+  last_synced_at timestamptz,
+  next_sync_at timestamptz not null default now(),
+  sync_lease_token uuid,
+  sync_lease_until timestamptz,
+  sync_failure_count integer not null default 0 check (sync_failure_count >= 0),
+  last_error_code text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  unique (id, user_id)
+);
+
+create table if not exists public.exchange_credentials (
+  connection_id uuid primary key references public.exchange_connections(id) on delete cascade,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  encrypted_credentials text not null,
+  encryption_iv text not null,
+  authentication_tag text not null,
+  key_version integer not null check (key_version > 0),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.exchange_order_contexts (
+  id uuid primary key default gen_random_uuid(),
+  connection_id uuid not null references public.exchange_connections(id) on delete cascade,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  provider text not null check (provider in ('okx', 'bybit', 'bitget', 'bingx')),
+  product text not null default 'usdt_perpetual' check (product = 'usdt_perpetual'),
+  external_order_id text not null,
+  symbol text not null,
+  position_mode text not null check (position_mode in ('one_way', 'hedge', 'unknown')),
+  position_side text not null check (position_side in ('net', 'long', 'short', 'unknown')),
+  open_close text not null default 'unknown' check (open_close in ('open', 'close', 'mixed', 'unknown')),
+  reduce_only boolean,
+  payload_fingerprint text not null check (length(payload_fingerprint) = 64),
+  observed_at timestamptz not null,
+  updated_at timestamptz not null default now(),
+  unique (connection_id, product, external_order_id)
+);
+
+create table if not exists public.exchange_trade_fills (
+  id uuid primary key default gen_random_uuid(),
+  connection_id uuid not null references public.exchange_connections(id) on delete cascade,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  provider text not null check (provider in ('okx', 'bybit', 'bitget', 'bingx')),
+  product text not null default 'usdt_perpetual' check (product = 'usdt_perpetual'),
+  external_trade_id text not null,
+  external_order_id text,
+  symbol text not null,
+  side text not null check (side in ('buy', 'sell')),
+  position_mode text not null check (position_mode in ('one_way', 'hedge', 'unknown')),
+  position_side text not null check (position_side in ('net', 'long', 'short', 'unknown')),
+  open_close text not null default 'unknown' check (open_close in ('open', 'close', 'mixed', 'unknown')),
+  reduce_only boolean,
+  quantity_base numeric(38, 18) not null check (quantity_base > 0),
+  quantity_contracts numeric(38, 18),
+  contract_multiplier numeric(38, 18),
+  price numeric(38, 18) not null check (price > 0),
+  quote_notional numeric(38, 18) not null,
+  provider_realized_pnl numeric(38, 18),
+  fee_native_signed numeric(38, 18) not null default 0,
+  fee_currency text not null,
+  fee_quote_signed numeric(38, 18),
+  executed_at timestamptz not null,
+  provider_sequence text,
+  execution_type text not null check (execution_type in ('trade', 'liquidation', 'adl', 'delivery', 'other')),
+  payload_fingerprint text not null check (length(payload_fingerprint) = 64),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  unique (connection_id, product, external_trade_id)
+);
+
+create table if not exists public.exchange_cashflows (
+  id uuid primary key default gen_random_uuid(),
+  connection_id uuid not null references public.exchange_connections(id) on delete cascade,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  provider text not null check (provider in ('okx', 'bybit', 'bitget', 'bingx')),
+  external_cashflow_id text not null,
+  symbol text,
+  position_side text not null check (position_side in ('net', 'long', 'short', 'unknown')),
+  cashflow_type text not null check (
+    cashflow_type in ('trade_fee', 'funding', 'liquidation_fee', 'adl', 'settlement', 'transfer', 'other')
+  ),
+  amount_signed numeric(38, 18) not null,
+  currency text not null,
+  amount_quote_signed numeric(38, 18),
+  occurred_at timestamptz not null,
+  related_trade_id text,
+  related_order_id text,
+  allocation_status text not null check (allocation_status in ('allocated', 'unallocated', 'ambiguous')),
+  reconciliation_only boolean not null default false,
+  payload_fingerprint text not null check (length(payload_fingerprint) = 64),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  unique (connection_id, external_cashflow_id)
+);
+
+create table if not exists public.exchange_trade_positions (
+  id uuid primary key default gen_random_uuid(),
+  connection_id uuid not null references public.exchange_connections(id) on delete cascade,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  position_fingerprint text not null check (length(position_fingerprint) = 64),
+  provider text not null check (provider in ('okx', 'bybit', 'bitget', 'bingx')),
+  round_trip_key text not null,
+  symbol text not null,
+  position_side text not null check (position_side in ('long', 'short')),
+  opened_at timestamptz not null,
+  closed_at timestamptz not null,
+  quantity_base numeric(38, 18) not null check (quantity_base > 0),
+  average_entry_price numeric(38, 18) not null,
+  average_exit_price numeric(38, 18) not null,
+  realized_pnl numeric(38, 18) not null,
+  provider_realized_pnl numeric(38, 18),
+  fee_total numeric(38, 18) not null default 0,
+  funding_total numeric(38, 18) not null default 0,
+  net_pnl numeric(38, 18) not null,
+  exit_reason text not null check (exit_reason in ('trade', 'liquidation', 'adl', 'delivery')),
+  fill_count integer not null check (fill_count > 0),
+  calculation_version text not null check (calculation_version = 'round_trip_v1'),
+  quality text not null check (quality in ('complete', 'partial')),
+  warnings text[] not null default array[]::text[],
+  is_current boolean not null default true,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  unique (connection_id, round_trip_key)
+);
+
+create table if not exists public.exchange_trade_assessments (
+  position_id uuid primary key,
+  connection_id uuid not null,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  status text not null check (status in ('ready', 'insufficient_data', 'market_data_unavailable')),
+  evaluation_version text not null check (evaluation_version = 'market_context_v1'),
+  position_fingerprint text not null check (length(position_fingerprint) = 64),
+  input_fingerprint text not null check (length(input_fingerprint) = 64),
+  market_provider text not null check (market_provider in ('okx', 'bybit', 'bitget', 'bingx')),
+  market_symbol text not null check (length(market_symbol) between 1 and 80),
+  primary_timeframe text not null check (primary_timeframe in ('1m', '5m', '15m', '1h', '4h')),
+  context_timeframe text not null check (context_timeframe in ('5m', '15m', '1h', '4h', '1d')),
+  requested_from timestamptz not null,
+  requested_until timestamptz not null check (requested_until >= requested_from),
+  coverage_ratio numeric(8, 6) not null check (coverage_ratio between 0 and 1),
+  expected_bars integer not null check (expected_bars >= 0 and expected_bars <= 2000),
+  observed_bars integer not null check (observed_bars >= 0 and observed_bars <= 2000),
+  max_gap_bars integer not null check (max_gap_bars >= 0 and max_gap_bars <= 2000),
+  confidence text not null check (confidence in ('high', 'medium', 'low', 'unavailable')),
+  entry_score smallint check (entry_score between 0 and 100),
+  entry_grade text check (entry_grade in ('a', 'b', 'c', 'd')),
+  exit_score smallint check (exit_score between 0 and 100),
+  exit_grade text check (exit_grade in ('a', 'b', 'c', 'd')),
+  holding_seconds bigint not null check (holding_seconds >= 0),
+  duration_class text not null check (duration_class in ('ultra_short', 'short', 'intraday', 'swing', 'position')),
+  significance text check (significance in ('meaningful', 'limited', 'noise')),
+  post_exit_confirmation text not null check (
+    post_exit_confirmation in ('reversal_after_exit', 'continued_after_exit', 'mixed', 'unavailable')
+  ),
+  metrics jsonb not null default '{}'::jsonb
+    check (jsonb_typeof(metrics) = 'object' and octet_length(metrics::text) <= 4000),
+  entry_reasons text[] not null default array[]::text[] check (cardinality(entry_reasons) <= 12),
+  exit_reasons text[] not null default array[]::text[] check (cardinality(exit_reasons) <= 12),
+  significance_reasons text[] not null default array[]::text[] check (cardinality(significance_reasons) <= 12),
+  warnings text[] not null default array[]::text[] check (cardinality(warnings) <= 12),
+  next_retry_at timestamptz,
+  attempt_count smallint not null default 1 check (attempt_count between 1 and 20),
+  evaluated_at timestamptz not null,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  check (
+    (
+      status = 'ready'
+      and confidence in ('high', 'medium', 'low')
+      and entry_score is not null
+      and entry_grade is not null
+      and significance is not null
+    )
+    or (
+      status = 'insufficient_data'
+      and confidence = 'low'
+      and entry_score is null
+      and entry_grade is null
+      and exit_score is null
+      and exit_grade is null
+      and significance is null
+      and post_exit_confirmation = 'unavailable'
+      and next_retry_at is not null
+    )
+    or (
+      status = 'market_data_unavailable'
+      and confidence = 'unavailable'
+      and entry_score is null
+      and entry_grade is null
+      and exit_score is null
+      and exit_grade is null
+      and significance is null
+      and post_exit_confirmation = 'unavailable'
+      and next_retry_at is not null
+    )
+  )
+);
+
+create table if not exists public.exchange_trade_reviews (
+  id uuid primary key default gen_random_uuid(),
+  position_id uuid not null unique,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  strategy_tags text[] not null default array[]::text[],
+  kept_principles text[] not null default array[]::text[],
+  broken_principles text[] not null default array[]::text[],
+  next_checkpoint text not null default '',
+  memo text not null default '',
+  reviewed_at timestamptz not null default now(),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.exchange_sync_checkpoints (
+  id uuid primary key default gen_random_uuid(),
+  connection_id uuid not null references public.exchange_connections(id) on delete cascade,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  stream text not null check (stream in ('fills', 'cashflows', 'orders')),
+  symbol text not null default '*',
+  cursor jsonb not null default '{}'::jsonb,
+  watermark timestamptz not null,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  unique (connection_id, stream, symbol)
+);
+
+create table if not exists public.exchange_sync_runs (
+  id uuid primary key default gen_random_uuid(),
+  connection_id uuid not null references public.exchange_connections(id) on delete cascade,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  status text not null check (
+    status in ('ready', 'partial', 'permission_changed', 'ip_mismatch', 'rate_limited', 'provider_unavailable')
+  ),
+  started_at timestamptz not null,
+  completed_at timestamptz not null default now(),
+  fill_count integer not null default 0 check (fill_count >= 0),
+  cashflow_count integer not null default 0 check (cashflow_count >= 0),
+  position_count integer not null default 0 check (position_count >= 0),
+  error_code text,
+  warnings text[] not null default array[]::text[]
+);
+
+alter table public.journals
+  add column if not exists trade_position_id uuid references public.exchange_trade_positions(id) on delete set null;
+alter table public.journals drop constraint if exists journals_source_check;
+alter table public.journals add constraint journals_source_check
+  check (source is null or source in ('manual', 'chart', 'scout', 'snapshot', 'alert', 'news', 'exchange'));
+
+create index if not exists exchange_connections_due_idx
+  on public.exchange_connections (next_sync_at, sync_lease_until)
+  where status <> 'disconnected';
+create index if not exists exchange_connections_user_idx
+  on public.exchange_connections (user_id, created_at);
+create unique index if not exists exchange_connections_one_active_provider_idx
+  on public.exchange_connections (user_id, provider)
+  where status <> 'disconnected';
+create index if not exists exchange_credentials_user_idx
+  on public.exchange_credentials (user_id);
+create index if not exists exchange_order_contexts_user_time_idx
+  on public.exchange_order_contexts (user_id, observed_at desc);
+create index if not exists exchange_trade_fills_user_time_idx
+  on public.exchange_trade_fills (user_id, executed_at desc);
+create index if not exists exchange_trade_fills_connection_symbol_time_idx
+  on public.exchange_trade_fills (connection_id, symbol, executed_at);
+create index if not exists exchange_cashflows_connection_time_idx
+  on public.exchange_cashflows (connection_id, occurred_at);
+create index if not exists exchange_trade_positions_user_closed_idx
+  on public.exchange_trade_positions (user_id, closed_at desc)
+  where is_current;
+create index if not exists exchange_trade_positions_connection_symbol_idx
+  on public.exchange_trade_positions (connection_id, symbol, closed_at);
+create index if not exists exchange_trade_assessments_user_time_idx
+  on public.exchange_trade_assessments (user_id, evaluated_at desc);
+create index if not exists exchange_trade_assessments_retry_idx
+  on public.exchange_trade_assessments (next_retry_at)
+  where status = 'market_data_unavailable';
+create index if not exists exchange_trade_reviews_user_idx
+  on public.exchange_trade_reviews (user_id, reviewed_at desc);
+create index if not exists exchange_sync_runs_user_time_idx
+  on public.exchange_sync_runs (user_id, completed_at desc);
+create index if not exists exchange_sync_runs_connection_idx
+  on public.exchange_sync_runs (connection_id);
+create index if not exists exchange_cashflows_connection_owner_idx
+  on public.exchange_cashflows (connection_id, user_id);
+create index if not exists exchange_cashflows_user_idx
+  on public.exchange_cashflows (user_id);
+create index if not exists exchange_credentials_connection_owner_idx
+  on public.exchange_credentials (connection_id, user_id);
+create index if not exists exchange_order_contexts_connection_owner_idx
+  on public.exchange_order_contexts (connection_id, user_id);
+create index if not exists exchange_sync_checkpoints_connection_owner_idx
+  on public.exchange_sync_checkpoints (connection_id, user_id);
+create index if not exists exchange_sync_checkpoints_user_idx
+  on public.exchange_sync_checkpoints (user_id);
+create index if not exists exchange_sync_runs_connection_owner_idx
+  on public.exchange_sync_runs (connection_id, user_id);
+create index if not exists exchange_trade_assessments_position_owner_idx
+  on public.exchange_trade_assessments (position_id, connection_id, user_id);
+create index if not exists exchange_trade_fills_connection_owner_idx
+  on public.exchange_trade_fills (connection_id, user_id);
+create index if not exists exchange_trade_positions_connection_owner_idx
+  on public.exchange_trade_positions (connection_id, user_id);
+create index if not exists exchange_trade_reviews_position_owner_idx
+  on public.exchange_trade_reviews (position_id, user_id);
+create index if not exists journals_trade_position_idx
+  on public.journals (trade_position_id)
+  where trade_position_id is not null;
+create unique index if not exists journals_exchange_trade_position_unique_idx
+  on public.journals (trade_position_id)
+  where source = 'exchange' and trade_position_id is not null;
+
+alter table public.exchange_credentials
+  drop constraint if exists exchange_credentials_connection_owner_fkey;
+alter table public.exchange_credentials
+  add constraint exchange_credentials_connection_owner_fkey
+  foreign key (connection_id, user_id)
+  references public.exchange_connections(id, user_id)
+  on delete cascade;
+alter table public.exchange_order_contexts
+  drop constraint if exists exchange_order_contexts_connection_owner_fkey;
+alter table public.exchange_order_contexts
+  add constraint exchange_order_contexts_connection_owner_fkey
+  foreign key (connection_id, user_id)
+  references public.exchange_connections(id, user_id)
+  on delete cascade;
+alter table public.exchange_trade_fills
+  drop constraint if exists exchange_trade_fills_connection_owner_fkey;
+alter table public.exchange_trade_fills
+  add constraint exchange_trade_fills_connection_owner_fkey
+  foreign key (connection_id, user_id)
+  references public.exchange_connections(id, user_id)
+  on delete cascade;
+alter table public.exchange_cashflows
+  drop constraint if exists exchange_cashflows_connection_owner_fkey;
+alter table public.exchange_cashflows
+  add constraint exchange_cashflows_connection_owner_fkey
+  foreign key (connection_id, user_id)
+  references public.exchange_connections(id, user_id)
+  on delete cascade;
+create unique index if not exists exchange_trade_positions_id_user_unique
+  on public.exchange_trade_positions (id, user_id);
+create unique index if not exists exchange_trade_positions_id_connection_user_unique
+  on public.exchange_trade_positions (id, connection_id, user_id);
+alter table public.exchange_trade_positions
+  drop constraint if exists exchange_trade_positions_connection_owner_fkey;
+alter table public.exchange_trade_positions
+  add constraint exchange_trade_positions_connection_owner_fkey
+  foreign key (connection_id, user_id)
+  references public.exchange_connections(id, user_id)
+  on delete cascade;
+alter table public.exchange_trade_assessments
+  drop constraint if exists exchange_trade_assessments_position_owner_fkey;
+alter table public.exchange_trade_assessments
+  add constraint exchange_trade_assessments_position_owner_fkey
+  foreign key (position_id, connection_id, user_id)
+  references public.exchange_trade_positions(id, connection_id, user_id)
+  on delete cascade;
+alter table public.exchange_trade_assessments
+  drop constraint if exists exchange_trade_assessments_connection_owner_fkey;
+alter table public.exchange_trade_reviews
+  drop constraint if exists exchange_trade_reviews_position_owner_fkey;
+alter table public.exchange_trade_reviews
+  add constraint exchange_trade_reviews_position_owner_fkey
+  foreign key (position_id, user_id)
+  references public.exchange_trade_positions(id, user_id)
+  on delete cascade;
+alter table public.exchange_sync_checkpoints
+  drop constraint if exists exchange_sync_checkpoints_connection_owner_fkey;
+alter table public.exchange_sync_checkpoints
+  add constraint exchange_sync_checkpoints_connection_owner_fkey
+  foreign key (connection_id, user_id)
+  references public.exchange_connections(id, user_id)
+  on delete cascade;
+alter table public.exchange_sync_runs
+  drop constraint if exists exchange_sync_runs_connection_owner_fkey;
+alter table public.exchange_sync_runs
+  add constraint exchange_sync_runs_connection_owner_fkey
+  foreign key (connection_id, user_id)
+  references public.exchange_connections(id, user_id)
+  on delete cascade;
+
+alter table public.exchange_connections enable row level security;
+alter table public.exchange_credentials enable row level security;
+alter table public.exchange_order_contexts enable row level security;
+alter table public.exchange_trade_fills enable row level security;
+alter table public.exchange_cashflows enable row level security;
+alter table public.exchange_trade_positions enable row level security;
+alter table public.exchange_trade_assessments enable row level security;
+alter table public.exchange_trade_reviews enable row level security;
+alter table public.exchange_sync_checkpoints enable row level security;
+alter table public.exchange_sync_runs enable row level security;
+
+drop policy if exists "exchange_connections_select_own" on public.exchange_connections;
+create policy "exchange_connections_select_own"
+  on public.exchange_connections for select to authenticated
+  using ((select auth.uid()) = user_id);
+drop policy if exists "exchange_credentials_service_only" on public.exchange_credentials;
+create policy "exchange_credentials_service_only"
+  on public.exchange_credentials for all to service_role
+  using (true) with check (true);
+drop policy if exists "exchange_order_contexts_select_own" on public.exchange_order_contexts;
+create policy "exchange_order_contexts_select_own"
+  on public.exchange_order_contexts for select to authenticated
+  using ((select auth.uid()) = user_id);
+drop policy if exists "exchange_trade_fills_select_own" on public.exchange_trade_fills;
+create policy "exchange_trade_fills_select_own"
+  on public.exchange_trade_fills for select to authenticated
+  using ((select auth.uid()) = user_id);
+drop policy if exists "exchange_cashflows_select_own" on public.exchange_cashflows;
+create policy "exchange_cashflows_select_own"
+  on public.exchange_cashflows for select to authenticated
+  using ((select auth.uid()) = user_id);
+drop policy if exists "exchange_trade_positions_select_own" on public.exchange_trade_positions;
+create policy "exchange_trade_positions_select_own"
+  on public.exchange_trade_positions for select to authenticated
+  using ((select auth.uid()) = user_id);
+drop policy if exists "exchange_trade_assessments_service_only" on public.exchange_trade_assessments;
+create policy "exchange_trade_assessments_service_only"
+  on public.exchange_trade_assessments for all to service_role
+  using (true) with check (true);
+drop policy if exists "exchange_trade_reviews_select_own" on public.exchange_trade_reviews;
+create policy "exchange_trade_reviews_select_own"
+  on public.exchange_trade_reviews for select to authenticated
+  using ((select auth.uid()) = user_id);
+drop policy if exists "exchange_sync_checkpoints_service_only" on public.exchange_sync_checkpoints;
+create policy "exchange_sync_checkpoints_service_only"
+  on public.exchange_sync_checkpoints for all to service_role
+  using (true) with check (true);
+drop policy if exists "exchange_sync_runs_select_own" on public.exchange_sync_runs;
+create policy "exchange_sync_runs_select_own"
+  on public.exchange_sync_runs for select to authenticated
+  using ((select auth.uid()) = user_id);
+
+revoke all privileges on table public.exchange_connections from public, anon, authenticated, service_role;
+revoke all privileges on table public.exchange_credentials from public, anon, authenticated, service_role;
+revoke all privileges on table public.exchange_order_contexts from public, anon, authenticated, service_role;
+revoke all privileges on table public.exchange_trade_fills from public, anon, authenticated, service_role;
+revoke all privileges on table public.exchange_cashflows from public, anon, authenticated, service_role;
+revoke all privileges on table public.exchange_trade_positions from public, anon, authenticated, service_role;
+revoke all privileges on table public.exchange_trade_assessments from public, anon, authenticated, service_role;
+revoke all privileges on table public.exchange_trade_reviews from public, anon, authenticated, service_role;
+revoke all privileges on table public.exchange_sync_checkpoints from public, anon, authenticated, service_role;
+revoke all privileges on table public.exchange_sync_runs from public, anon, authenticated, service_role;
+
+grant select, insert, update, delete on table public.exchange_connections to service_role;
+grant select, insert, update, delete on table public.exchange_credentials to service_role;
+grant select, insert, update, delete on table public.exchange_order_contexts to service_role;
+grant select, insert, update, delete on table public.exchange_trade_fills to service_role;
+grant select, insert, update, delete on table public.exchange_cashflows to service_role;
+grant select, insert, update, delete on table public.exchange_trade_positions to service_role;
+grant select, insert, update, delete on table public.exchange_trade_assessments to service_role;
+grant select, insert, update, delete on table public.exchange_trade_reviews to service_role;
+grant select, insert, update, delete on table public.exchange_sync_checkpoints to service_role;
+grant select, insert, update, delete on table public.exchange_sync_runs to service_role;
+
+create or replace function public.set_exchange_updated_at()
+returns trigger
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+begin
+  new.updated_at = now();
+  return new;
+end
+$$;
+
+create or replace function public.enforce_journal_trade_position_owner()
+returns trigger
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+begin
+  if new.trade_position_id is not null and not exists (
+    select 1
+    from public.exchange_trade_positions position
+    where position.id = new.trade_position_id
+      and position.user_id = new.user_id
+  ) then
+    raise exception 'journal trade position owner mismatch';
+  end if;
+  return new;
+end
+$$;
+
+create or replace function public.exchange_user_has_coin_pro(p_user_id uuid)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select
+    coalesce((
+      select account.raw_app_meta_data ->> 'role' = 'admin'
+      from auth.users account
+      where account.id = p_user_id
+    ), false)
+    or exists (
+      select 1
+      from public.subscriptions subscription
+      where subscription.user_id = p_user_id
+        and subscription.revoked_at is null
+        and subscription.status in ('trialing', 'active', 'canceled')
+        and subscription.current_period_end > now()
+        and subscription.market_scope in ('crypto', 'bundle')
+    )
+$$;
+
+drop trigger if exists journals_trade_position_owner_guard on public.journals;
+create trigger journals_trade_position_owner_guard
+before insert or update of trade_position_id, user_id on public.journals
+for each row execute function public.enforce_journal_trade_position_owner();
+
+drop trigger if exists set_exchange_connections_updated_at on public.exchange_connections;
+create trigger set_exchange_connections_updated_at
+before update on public.exchange_connections
+for each row execute function public.set_exchange_updated_at();
+drop trigger if exists set_exchange_credentials_updated_at on public.exchange_credentials;
+create trigger set_exchange_credentials_updated_at
+before update on public.exchange_credentials
+for each row execute function public.set_exchange_updated_at();
+drop trigger if exists set_exchange_order_contexts_updated_at on public.exchange_order_contexts;
+create trigger set_exchange_order_contexts_updated_at
+before update on public.exchange_order_contexts
+for each row execute function public.set_exchange_updated_at();
+drop trigger if exists set_exchange_trade_fills_updated_at on public.exchange_trade_fills;
+create trigger set_exchange_trade_fills_updated_at
+before update on public.exchange_trade_fills
+for each row execute function public.set_exchange_updated_at();
+drop trigger if exists set_exchange_cashflows_updated_at on public.exchange_cashflows;
+create trigger set_exchange_cashflows_updated_at
+before update on public.exchange_cashflows
+for each row execute function public.set_exchange_updated_at();
+drop trigger if exists set_exchange_trade_positions_updated_at on public.exchange_trade_positions;
+create trigger set_exchange_trade_positions_updated_at
+before update on public.exchange_trade_positions
+for each row execute function public.set_exchange_updated_at();
+drop trigger if exists set_exchange_trade_assessments_updated_at on public.exchange_trade_assessments;
+create trigger set_exchange_trade_assessments_updated_at
+before update on public.exchange_trade_assessments
+for each row execute function public.set_exchange_updated_at();
+drop trigger if exists set_exchange_trade_reviews_updated_at on public.exchange_trade_reviews;
+create trigger set_exchange_trade_reviews_updated_at
+before update on public.exchange_trade_reviews
+for each row execute function public.set_exchange_updated_at();
+drop trigger if exists set_exchange_sync_checkpoints_updated_at on public.exchange_sync_checkpoints;
+create trigger set_exchange_sync_checkpoints_updated_at
+before update on public.exchange_sync_checkpoints
+for each row execute function public.set_exchange_updated_at();
+
+create or replace function public.create_exchange_connection(
+  p_id uuid,
+  p_user_id uuid,
+  p_provider text,
+  p_label text,
+  p_account_uid_hash text,
+  p_account_mode text,
+  p_position_mode text,
+  p_masked_api_key text,
+  p_permission_summary jsonb,
+  p_ip_whitelist text[],
+  p_history_days integer,
+  p_first_sync_from timestamptz,
+  p_flat_baseline_at timestamptz,
+  p_baseline_open_symbols text[],
+  p_connection_limit integer,
+  p_encrypted_credentials text,
+  p_encryption_iv text,
+  p_authentication_tag text,
+  p_key_version integer
+)
+returns table (id uuid)
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_allowed_connection_limit integer;
+  v_allowed_history_days integer;
+  v_connection_count integer;
+begin
+  perform pg_advisory_xact_lock(hashtextextended(p_user_id::text, 0));
+  if not public.exchange_user_has_coin_pro(p_user_id) then
+    raise exception 'exchange coin pro required';
+  end if;
+  v_allowed_connection_limit := 5;
+  v_allowed_history_days := 90;
+  if p_provider not in ('okx', 'bybit', 'bitget', 'bingx') then
+    raise exception 'exchange provider unavailable';
+  end if;
+  if p_history_days not in (30, 90) then raise exception 'invalid history window'; end if;
+  if p_history_days > v_allowed_history_days or coalesce(p_connection_limit, 1) > v_allowed_connection_limit then
+    raise exception 'exchange entitlement changed';
+  end if;
+  if exists (
+    select 1
+    from public.account_deletion_requests deletion
+    where deletion.user_id = p_user_id
+      and deletion.status in ('pending', 'processing', 'failed')
+  ) then
+    raise exception 'account deletion pending';
+  end if;
+  select count(*) into v_connection_count
+  from public.exchange_connections connection
+  where connection.user_id = p_user_id
+    and connection.status <> 'disconnected';
+  if v_connection_count >= greatest(1, least(coalesce(p_connection_limit, 1), v_allowed_connection_limit)) then
+    raise exception 'exchange connection limit reached';
+  end if;
+
+  insert into public.exchange_connections (
+    id, user_id, provider, label, account_uid_hash, account_mode, position_mode,
+    status, masked_api_key, permission_summary, ip_whitelist, history_days, first_sync_from,
+    flat_baseline_at, baseline_open_symbols
+  )
+  values (
+    p_id, p_user_id, p_provider, left(coalesce(p_label, ''), 80), p_account_uid_hash,
+    left(coalesce(p_account_mode, 'unknown'), 40), p_position_mode, 'syncing', p_masked_api_key,
+    coalesce(p_permission_summary, '{}'::jsonb), coalesce(p_ip_whitelist, array[]::text[]),
+    p_history_days, p_first_sync_from, p_flat_baseline_at,
+    coalesce(p_baseline_open_symbols, array[]::text[])
+  );
+
+  insert into public.exchange_credentials (
+    connection_id, user_id, encrypted_credentials, encryption_iv, authentication_tag, key_version
+  )
+  values (
+    p_id, p_user_id, p_encrypted_credentials, p_encryption_iv, p_authentication_tag, p_key_version
+  );
+  return query select p_id;
+end
+$$;
+
+create or replace function public.disconnect_exchange_connection(
+  p_connection_id uuid,
+  p_user_id uuid,
+  p_delete_history boolean
+)
+returns boolean
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_changed uuid;
+begin
+  delete from public.exchange_credentials credential
+  where credential.connection_id = p_connection_id
+    and credential.user_id = p_user_id;
+
+  if p_delete_history then
+    delete from public.journals journal
+    where journal.user_id = p_user_id
+      and journal.source = 'exchange'
+      and journal.trade_position_id in (
+        select position.id
+        from public.exchange_trade_positions position
+        where position.connection_id = p_connection_id
+          and position.user_id = p_user_id
+      );
+    delete from public.exchange_connections connection
+    where connection.id = p_connection_id
+      and connection.user_id = p_user_id
+    returning connection.id into v_changed;
+  else
+    update public.exchange_connections connection
+    set status = 'disconnected',
+        sync_lease_token = null,
+        sync_lease_until = null,
+        next_sync_at = now() + interval '100 years',
+        permission_summary = '{}'::jsonb,
+        ip_whitelist = array[]::text[],
+        last_error_code = null
+    where connection.id = p_connection_id
+      and connection.user_id = p_user_id
+    returning connection.id into v_changed;
+  end if;
+  return v_changed is not null;
+end
+$$;
+
+create or replace function public.claim_exchange_connection(
+  p_connection_id uuid,
+  p_user_id uuid,
+  p_lease_token uuid
+)
+returns boolean
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_claimed uuid;
+  v_has_coin_pro boolean;
+begin
+  v_has_coin_pro := public.exchange_user_has_coin_pro(p_user_id);
+  if not v_has_coin_pro then
+    return false;
+  end if;
+  update public.exchange_connections connection
+  set status = 'syncing',
+      sync_lease_token = p_lease_token,
+      sync_lease_until = now() + interval '5 minutes',
+      last_error_code = null,
+      history_days = connection.history_days,
+      first_sync_from = connection.first_sync_from
+  where connection.id = p_connection_id
+    and connection.user_id = p_user_id
+    and connection.status <> 'disconnected'
+    and (connection.sync_lease_until is null or connection.sync_lease_until < now())
+    and not exists (
+      select 1
+      from public.account_deletion_requests deletion
+      where deletion.user_id = p_user_id
+        and deletion.status in ('pending', 'processing', 'failed')
+    )
+  returning connection.id into v_claimed;
+  return v_claimed is not null;
+end
+$$;
+
+create or replace function public.claim_due_exchange_connections(
+  p_limit integer,
+  p_lease_token uuid
+)
+returns table (
+  id uuid,
+  user_id uuid,
+  provider text,
+  history_days integer
+)
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  return query
+  with ranked as (
+    select
+      connection.id,
+      connection.user_id,
+      row_number() over (
+        partition by connection.user_id
+        order by connection.created_at, connection.id
+      ) as connection_rank,
+      public.exchange_user_has_coin_pro(connection.user_id) as has_coin_pro
+    from public.exchange_connections connection
+    where connection.status <> 'disconnected'
+  ),
+  due as (
+    select connection.id
+    from public.exchange_connections connection
+    join ranked on ranked.id = connection.id
+    where ranked.has_coin_pro
+      and connection.next_sync_at <= now()
+      and (connection.sync_lease_until is null or connection.sync_lease_until < now())
+      and not exists (
+        select 1
+        from public.account_deletion_requests deletion
+        where deletion.user_id = connection.user_id
+          and deletion.status in ('pending', 'processing', 'failed')
+      )
+    order by connection.next_sync_at, connection.id
+    for update of connection skip locked
+    limit greatest(1, least(coalesce(p_limit, 10), 25))
+  ),
+  claimed as (
+    update public.exchange_connections connection
+    set status = 'syncing',
+        sync_lease_token = p_lease_token,
+        sync_lease_until = now() + interval '5 minutes',
+        last_error_code = null,
+        history_days = connection.history_days,
+        first_sync_from = connection.first_sync_from
+    from due
+    join ranked on ranked.id = due.id
+    where connection.id = due.id
+    returning connection.id, connection.user_id, connection.provider, connection.history_days
+  )
+  select claimed.id, claimed.user_id, claimed.provider, claimed.history_days
+  from claimed;
+end
+$$;
+
+create or replace function public.commit_exchange_sync_batch(
+  p_connection_id uuid,
+  p_user_id uuid,
+  p_lease_token uuid,
+  p_started_at timestamptz,
+  p_status text,
+  p_stream text,
+  p_symbol text,
+  p_cursor jsonb,
+  p_watermark timestamptz,
+  p_orders jsonb,
+  p_fills jsonb,
+  p_cashflows jsonb,
+  p_positions jsonb,
+  p_symbol_flat_baselines jsonb,
+  p_warnings text[]
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_connection public.exchange_connections%rowtype;
+  v_has_coin_pro boolean;
+  v_order_count integer := 0;
+  v_fill_count integer := 0;
+  v_cashflow_count integer := 0;
+  v_position_count integer := 0;
+begin
+  if p_status not in ('ready', 'partial') then
+    raise exception 'invalid exchange sync status';
+  end if;
+  if p_stream not in ('fills', 'cashflows', 'orders') then
+    raise exception 'invalid exchange sync stream';
+  end if;
+
+  select * into v_connection
+  from public.exchange_connections connection
+  where connection.id = p_connection_id
+    and connection.user_id = p_user_id
+    and connection.sync_lease_token = p_lease_token
+    and connection.sync_lease_until >= now()
+  for update;
+  if not found then raise exception 'exchange sync lease not found'; end if;
+  v_has_coin_pro := public.exchange_user_has_coin_pro(p_user_id);
+  if not v_has_coin_pro then
+    raise exception 'exchange coin pro required';
+  end if;
+  if exists (
+    select 1
+    from public.account_deletion_requests deletion
+    where deletion.user_id = p_user_id
+      and deletion.status in ('pending', 'processing', 'failed')
+  ) then
+    raise exception 'account deletion pending';
+  end if;
+
+  insert into public.exchange_order_contexts (
+    connection_id, user_id, provider, external_order_id, symbol, position_mode,
+    position_side, open_close, reduce_only, payload_fingerprint, observed_at
+  )
+  select
+    p_connection_id, p_user_id, v_connection.provider, row.external_order_id, row.symbol,
+    row.position_mode, row.position_side, row.open_close, row.reduce_only, row.payload_fingerprint, row.observed_at
+  from jsonb_to_recordset(coalesce(p_orders, '[]'::jsonb)) as row(
+    external_order_id text,
+    symbol text,
+    position_mode text,
+    position_side text,
+    open_close text,
+    reduce_only boolean,
+    payload_fingerprint text,
+    observed_at timestamptz
+  )
+  on conflict (connection_id, product, external_order_id) do update set
+    symbol = excluded.symbol,
+    position_mode = excluded.position_mode,
+    position_side = excluded.position_side,
+    open_close = excluded.open_close,
+    reduce_only = excluded.reduce_only,
+    payload_fingerprint = excluded.payload_fingerprint,
+    observed_at = excluded.observed_at;
+  get diagnostics v_order_count = row_count;
+
+  insert into public.exchange_trade_fills (
+    connection_id, user_id, provider, external_trade_id, external_order_id, symbol, side,
+    position_mode, position_side, open_close, reduce_only, quantity_base, quantity_contracts,
+    contract_multiplier, price, quote_notional, provider_realized_pnl, fee_native_signed,
+    fee_currency, fee_quote_signed, executed_at, provider_sequence, execution_type, payload_fingerprint
+  )
+  select
+    p_connection_id, p_user_id, v_connection.provider, row.external_trade_id, row.external_order_id,
+    row.symbol, row.side, row.position_mode, row.position_side, row.open_close, row.reduce_only, row.quantity_base,
+    row.quantity_contracts, row.contract_multiplier, row.price, row.quote_notional,
+    row.provider_realized_pnl, row.fee_native_signed, row.fee_currency, row.fee_quote_signed,
+    row.executed_at, row.provider_sequence, row.execution_type, row.payload_fingerprint
+  from jsonb_to_recordset(coalesce(p_fills, '[]'::jsonb)) as row(
+    external_trade_id text,
+    external_order_id text,
+    symbol text,
+    side text,
+    position_mode text,
+    position_side text,
+    open_close text,
+    reduce_only boolean,
+    quantity_base numeric,
+    quantity_contracts numeric,
+    contract_multiplier numeric,
+    price numeric,
+    quote_notional numeric,
+    provider_realized_pnl numeric,
+    fee_native_signed numeric,
+    fee_currency text,
+    fee_quote_signed numeric,
+    executed_at timestamptz,
+    provider_sequence text,
+    execution_type text,
+    payload_fingerprint text
+  )
+  on conflict (connection_id, product, external_trade_id) do update set
+    external_order_id = excluded.external_order_id,
+    symbol = excluded.symbol,
+    side = excluded.side,
+    position_mode = excluded.position_mode,
+    position_side = excluded.position_side,
+    open_close = excluded.open_close,
+    reduce_only = excluded.reduce_only,
+    quantity_base = excluded.quantity_base,
+    quantity_contracts = excluded.quantity_contracts,
+    contract_multiplier = excluded.contract_multiplier,
+    price = excluded.price,
+    quote_notional = excluded.quote_notional,
+    provider_realized_pnl = excluded.provider_realized_pnl,
+    fee_native_signed = excluded.fee_native_signed,
+    fee_currency = excluded.fee_currency,
+    fee_quote_signed = excluded.fee_quote_signed,
+    executed_at = excluded.executed_at,
+    provider_sequence = excluded.provider_sequence,
+    execution_type = excluded.execution_type,
+    payload_fingerprint = excluded.payload_fingerprint;
+  get diagnostics v_fill_count = row_count;
+
+  insert into public.exchange_cashflows (
+    connection_id, user_id, provider, external_cashflow_id, symbol, position_side,
+    cashflow_type, amount_signed, currency, amount_quote_signed, occurred_at,
+    related_trade_id, related_order_id, allocation_status, reconciliation_only, payload_fingerprint
+  )
+  select
+    p_connection_id, p_user_id, v_connection.provider, row.external_cashflow_id, row.symbol,
+    row.position_side, row.cashflow_type, row.amount_signed, row.currency, row.amount_quote_signed,
+    row.occurred_at, row.related_trade_id, row.related_order_id, row.allocation_status,
+    row.reconciliation_only, row.payload_fingerprint
+  from jsonb_to_recordset(coalesce(p_cashflows, '[]'::jsonb)) as row(
+    external_cashflow_id text,
+    symbol text,
+    position_side text,
+    cashflow_type text,
+    amount_signed numeric,
+    currency text,
+    amount_quote_signed numeric,
+    occurred_at timestamptz,
+    related_trade_id text,
+    related_order_id text,
+    allocation_status text,
+    reconciliation_only boolean,
+    payload_fingerprint text
+  )
+  on conflict (connection_id, external_cashflow_id) do update set
+    symbol = excluded.symbol,
+    position_side = excluded.position_side,
+    cashflow_type = excluded.cashflow_type,
+    amount_signed = excluded.amount_signed,
+    currency = excluded.currency,
+    amount_quote_signed = excluded.amount_quote_signed,
+    occurred_at = excluded.occurred_at,
+    related_trade_id = excluded.related_trade_id,
+    related_order_id = excluded.related_order_id,
+    allocation_status = excluded.allocation_status,
+    reconciliation_only = excluded.reconciliation_only,
+    payload_fingerprint = excluded.payload_fingerprint;
+  get diagnostics v_cashflow_count = row_count;
+
+  update public.exchange_trade_positions position
+  set is_current = false
+  where position.connection_id = p_connection_id
+    and position.user_id = p_user_id;
+
+  insert into public.exchange_trade_positions (
+    connection_id, user_id, position_fingerprint, provider, round_trip_key, symbol, position_side, opened_at, closed_at,
+    quantity_base, average_entry_price, average_exit_price, realized_pnl, provider_realized_pnl,
+    fee_total, funding_total, net_pnl, exit_reason, fill_count, calculation_version, quality, warnings,
+    is_current
+  )
+  select
+    p_connection_id, p_user_id, row.position_fingerprint, v_connection.provider, row.round_trip_key, row.symbol,
+    row.position_side, row.opened_at, row.closed_at, row.quantity_base, row.average_entry_price,
+    row.average_exit_price, row.realized_pnl, row.provider_realized_pnl, row.fee_total,
+    row.funding_total, row.net_pnl, row.exit_reason, row.fill_count, row.calculation_version,
+    row.quality, coalesce(row.warnings, array[]::text[]), true
+  from jsonb_to_recordset(coalesce(p_positions, '[]'::jsonb)) as row(
+    position_fingerprint text,
+    round_trip_key text,
+    symbol text,
+    position_side text,
+    opened_at timestamptz,
+    closed_at timestamptz,
+    quantity_base numeric,
+    average_entry_price numeric,
+    average_exit_price numeric,
+    realized_pnl numeric,
+    provider_realized_pnl numeric,
+    fee_total numeric,
+    funding_total numeric,
+    net_pnl numeric,
+    exit_reason text,
+    fill_count integer,
+    calculation_version text,
+    quality text,
+    warnings text[]
+  )
+  on conflict (connection_id, round_trip_key) do update set
+    position_fingerprint = excluded.position_fingerprint,
+    symbol = excluded.symbol,
+    position_side = excluded.position_side,
+    opened_at = excluded.opened_at,
+    closed_at = excluded.closed_at,
+    quantity_base = excluded.quantity_base,
+    average_entry_price = excluded.average_entry_price,
+    average_exit_price = excluded.average_exit_price,
+    realized_pnl = excluded.realized_pnl,
+    provider_realized_pnl = excluded.provider_realized_pnl,
+    fee_total = excluded.fee_total,
+    funding_total = excluded.funding_total,
+    net_pnl = excluded.net_pnl,
+    exit_reason = excluded.exit_reason,
+    fill_count = excluded.fill_count,
+    calculation_version = excluded.calculation_version,
+    quality = excluded.quality,
+    warnings = excluded.warnings,
+    is_current = true;
+  get diagnostics v_position_count = row_count;
+
+  delete from public.exchange_trade_assessments assessment
+  using public.exchange_trade_positions position
+  where position.id = assessment.position_id
+    and position.connection_id = p_connection_id
+    and position.user_id = p_user_id
+    and (
+      position.quality <> 'complete'
+      or assessment.position_fingerprint <> position.position_fingerprint
+    );
+
+  insert into public.exchange_sync_checkpoints (
+    connection_id, user_id, stream, symbol, cursor, watermark
+  )
+  values (
+    p_connection_id, p_user_id, p_stream, coalesce(nullif(p_symbol, ''), '*'),
+    coalesce(p_cursor, '{}'::jsonb), p_watermark
+  )
+  on conflict (connection_id, stream, symbol) do update set
+    cursor = excluded.cursor,
+    watermark = excluded.watermark;
+
+  update public.exchange_connections connection
+  set status = p_status,
+      last_synced_at = now(),
+      next_sync_at = now() + interval '15 minutes',
+      sync_lease_token = null,
+      sync_lease_until = null,
+      sync_failure_count = 0,
+      last_error_code = null,
+      symbol_flat_baselines = coalesce(p_symbol_flat_baselines, connection.symbol_flat_baselines)
+  where connection.id = p_connection_id
+    and connection.user_id = p_user_id
+    and connection.sync_lease_token = p_lease_token;
+
+  insert into public.exchange_sync_runs (
+    connection_id, user_id, status, started_at, fill_count, cashflow_count,
+    position_count, warnings
+  )
+  values (
+    p_connection_id, p_user_id, p_status, p_started_at, v_fill_count, v_cashflow_count,
+    v_position_count, coalesce(p_warnings, array[]::text[])
+  );
+
+  return jsonb_build_object(
+    'orders', v_order_count,
+    'fills', v_fill_count,
+    'cashflows', v_cashflow_count,
+    'positions', v_position_count
+  );
+end
+$$;
+
+create or replace function public.list_due_exchange_trade_assessment_positions(
+  p_user_id uuid,
+  p_connection_id uuid,
+  p_now timestamptz,
+  p_limit integer
+)
+returns setof public.exchange_trade_positions
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if not public.exchange_user_has_coin_pro(p_user_id) then
+    raise exception 'exchange coin pro required';
+  end if;
+  if exists (
+    select 1
+    from public.account_deletion_requests deletion
+    where deletion.user_id = p_user_id
+      and deletion.status in ('pending', 'processing', 'failed')
+  ) then
+    raise exception 'account deletion pending';
+  end if;
+  if not exists (
+    select 1
+    from public.exchange_connections connection
+    where connection.id = p_connection_id
+      and connection.user_id = p_user_id
+      and connection.status <> 'disconnected'
+  ) then
+    raise exception 'active exchange connection not found';
+  end if;
+
+  return query
+  select position.*
+  from public.exchange_trade_positions position
+  left join public.exchange_trade_assessments assessment
+    on assessment.position_id = position.id
+  where position.user_id = p_user_id
+    and position.connection_id = p_connection_id
+    and position.is_current
+    and position.quality = 'complete'
+    and (
+      assessment.position_id is null
+      or assessment.position_fingerprint <> position.position_fingerprint
+      or assessment.evaluation_version <> 'market_context_v1'
+      or (
+        assessment.next_retry_at is not null
+        and assessment.next_retry_at <= coalesce(p_now, now())
+        and assessment.attempt_count < 12
+      )
+    )
+  order by
+    case when assessment.position_id is null then 0 else 1 end,
+    position.closed_at desc
+  limit greatest(1, least(coalesce(p_limit, 2), 10));
+end
+$$;
+
+create or replace function public.upsert_exchange_trade_assessment(
+  p_position_id uuid,
+  p_connection_id uuid,
+  p_user_id uuid,
+  p_position_fingerprint text,
+  p_assessment jsonb
+)
+returns boolean
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_position public.exchange_trade_positions%rowtype;
+  v_existing public.exchange_trade_assessments%rowtype;
+  v_status text := p_assessment ->> 'status';
+  v_metrics jsonb := coalesce(p_assessment -> 'metrics', '{}'::jsonb);
+  v_entry_reasons text[];
+  v_exit_reasons text[];
+  v_significance_reasons text[];
+  v_warnings text[];
+  v_upsert_count integer := 0;
+begin
+  if not public.exchange_user_has_coin_pro(p_user_id) then
+    raise exception 'exchange coin pro required';
+  end if;
+  if exists (
+    select 1
+    from public.account_deletion_requests deletion
+    where deletion.user_id = p_user_id
+      and deletion.status in ('pending', 'processing', 'failed')
+  ) then
+    raise exception 'account deletion pending';
+  end if;
+  select * into v_position
+  from public.exchange_trade_positions position
+  where position.id = p_position_id
+    and position.connection_id = p_connection_id
+    and position.user_id = p_user_id
+    and position.is_current
+  for update;
+  if not found then raise exception 'current exchange position not found'; end if;
+  if v_position.quality <> 'complete' then
+    raise exception 'complete exchange position required';
+  end if;
+  if length(coalesce(p_position_fingerprint, '')) <> 64
+     or p_position_fingerprint <> v_position.position_fingerprint then
+    raise exception 'stale exchange position fingerprint';
+  end if;
+  if octet_length(coalesce(p_assessment::text, '')) > 12000 then
+    raise exception 'exchange assessment payload too large';
+  end if;
+  if v_status not in ('ready', 'insufficient_data', 'market_data_unavailable') then
+    raise exception 'invalid exchange assessment status';
+  end if;
+  if p_assessment ->> 'evaluation_version' <> 'market_context_v1' then
+    raise exception 'invalid exchange assessment version';
+  end if;
+  if length(coalesce(p_assessment ->> 'input_fingerprint', '')) <> 64 then
+    raise exception 'invalid exchange assessment input fingerprint';
+  end if;
+  if p_assessment ->> 'market_provider' <> v_position.provider then
+    raise exception 'exchange assessment provider mismatch';
+  end if;
+  if v_status = 'ready' and (
+    p_assessment ->> 'confidence' not in ('high', 'medium', 'low')
+    or nullif(p_assessment ->> 'entry_score', '') is null
+    or nullif(p_assessment ->> 'entry_grade', '') is null
+    or nullif(p_assessment ->> 'significance', '') is null
+  ) then
+    raise exception 'invalid ready exchange assessment';
+  end if;
+  if v_status in ('insufficient_data', 'market_data_unavailable') and (
+    nullif(p_assessment ->> 'entry_score', '') is not null
+    or nullif(p_assessment ->> 'entry_grade', '') is not null
+    or nullif(p_assessment ->> 'exit_score', '') is not null
+    or nullif(p_assessment ->> 'exit_grade', '') is not null
+    or nullif(p_assessment ->> 'significance', '') is not null
+    or p_assessment ->> 'post_exit_confirmation' <> 'unavailable'
+    or nullif(p_assessment ->> 'next_retry_at', '') is null
+  ) then
+    raise exception 'invalid deferred exchange assessment';
+  end if;
+  if v_status = 'insufficient_data' and p_assessment ->> 'confidence' <> 'low' then
+    raise exception 'invalid insufficient exchange assessment confidence';
+  end if;
+  if v_status = 'market_data_unavailable' and p_assessment ->> 'confidence' <> 'unavailable' then
+    raise exception 'invalid unavailable exchange assessment confidence';
+  end if;
+  select * into v_existing
+  from public.exchange_trade_assessments assessment
+  where assessment.position_id = p_position_id
+  for update;
+  if found and v_existing.position_fingerprint = p_position_fingerprint then
+    if (p_assessment ->> 'evaluated_at')::timestamptz <= v_existing.evaluated_at then
+      return false;
+    end if;
+    if (
+      case v_status
+        when 'ready' then 3
+        when 'insufficient_data' then 2
+        else 1
+      end
+      <
+      case v_existing.status
+        when 'ready' then 3
+        when 'insufficient_data' then 2
+        else 1
+      end
+    ) then
+      update public.exchange_trade_assessments assessment
+      set attempt_count = least(assessment.attempt_count + 1, 20),
+          next_retry_at = coalesce(
+            nullif(p_assessment ->> 'next_retry_at', '')::timestamptz,
+            assessment.next_retry_at
+          )
+      where assessment.position_id = p_position_id;
+      return false;
+    end if;
+  end if;
+  if jsonb_typeof(v_metrics) <> 'object' or octet_length(v_metrics::text) > 4000 then
+    raise exception 'invalid exchange assessment metrics';
+  end if;
+  if coalesce(jsonb_typeof(p_assessment -> 'entry_reasons'), 'array') <> 'array'
+     or coalesce(jsonb_typeof(p_assessment -> 'exit_reasons'), 'array') <> 'array'
+     or coalesce(jsonb_typeof(p_assessment -> 'significance_reasons'), 'array') <> 'array'
+     or coalesce(jsonb_typeof(p_assessment -> 'warnings'), 'array') <> 'array' then
+    raise exception 'invalid exchange assessment reasons';
+  end if;
+
+  select coalesce(array_agg(left(value, 80)), array[]::text[])
+  into v_entry_reasons
+  from jsonb_array_elements_text(coalesce(p_assessment -> 'entry_reasons', '[]'::jsonb)) value;
+  select coalesce(array_agg(left(value, 80)), array[]::text[])
+  into v_exit_reasons
+  from jsonb_array_elements_text(coalesce(p_assessment -> 'exit_reasons', '[]'::jsonb)) value;
+  select coalesce(array_agg(left(value, 80)), array[]::text[])
+  into v_significance_reasons
+  from jsonb_array_elements_text(coalesce(p_assessment -> 'significance_reasons', '[]'::jsonb)) value;
+  select coalesce(array_agg(left(value, 80)), array[]::text[])
+  into v_warnings
+  from jsonb_array_elements_text(coalesce(p_assessment -> 'warnings', '[]'::jsonb)) value;
+  if cardinality(v_entry_reasons) > 12
+     or cardinality(v_exit_reasons) > 12
+     or cardinality(v_significance_reasons) > 12
+     or cardinality(v_warnings) > 12 then
+    raise exception 'exchange assessment reason limit exceeded';
+  end if;
+
+  insert into public.exchange_trade_assessments (
+    position_id, connection_id, user_id, status, evaluation_version,
+    position_fingerprint, input_fingerprint, market_provider, market_symbol,
+    primary_timeframe, context_timeframe, requested_from, requested_until,
+    coverage_ratio, expected_bars, observed_bars, max_gap_bars, confidence,
+    entry_score, entry_grade, exit_score, exit_grade, holding_seconds,
+    duration_class, significance, post_exit_confirmation, metrics,
+    entry_reasons, exit_reasons, significance_reasons, warnings,
+    next_retry_at, attempt_count, evaluated_at
+  )
+  values (
+    p_position_id, p_connection_id, p_user_id, v_status, p_assessment ->> 'evaluation_version',
+    p_position_fingerprint, p_assessment ->> 'input_fingerprint', p_assessment ->> 'market_provider',
+    left(p_assessment ->> 'market_symbol', 80), p_assessment ->> 'primary_timeframe',
+    p_assessment ->> 'context_timeframe', (p_assessment ->> 'requested_from')::timestamptz,
+    (p_assessment ->> 'requested_until')::timestamptz,
+    (p_assessment ->> 'coverage_ratio')::numeric,
+    (p_assessment ->> 'expected_bars')::integer,
+    (p_assessment ->> 'observed_bars')::integer,
+    (p_assessment ->> 'max_gap_bars')::integer,
+    p_assessment ->> 'confidence',
+    nullif(p_assessment ->> 'entry_score', '')::smallint,
+    nullif(p_assessment ->> 'entry_grade', ''),
+    nullif(p_assessment ->> 'exit_score', '')::smallint,
+    nullif(p_assessment ->> 'exit_grade', ''),
+    (p_assessment ->> 'holding_seconds')::bigint,
+    p_assessment ->> 'duration_class',
+    nullif(p_assessment ->> 'significance', ''),
+    p_assessment ->> 'post_exit_confirmation',
+    v_metrics, v_entry_reasons, v_exit_reasons, v_significance_reasons, v_warnings,
+    nullif(p_assessment ->> 'next_retry_at', '')::timestamptz, 1,
+    (p_assessment ->> 'evaluated_at')::timestamptz
+  )
+  on conflict (position_id) do update set
+    connection_id = excluded.connection_id,
+    user_id = excluded.user_id,
+    status = excluded.status,
+    evaluation_version = excluded.evaluation_version,
+    position_fingerprint = excluded.position_fingerprint,
+    input_fingerprint = excluded.input_fingerprint,
+    market_provider = excluded.market_provider,
+    market_symbol = excluded.market_symbol,
+    primary_timeframe = excluded.primary_timeframe,
+    context_timeframe = excluded.context_timeframe,
+    requested_from = excluded.requested_from,
+    requested_until = excluded.requested_until,
+    coverage_ratio = excluded.coverage_ratio,
+    expected_bars = excluded.expected_bars,
+    observed_bars = excluded.observed_bars,
+    max_gap_bars = excluded.max_gap_bars,
+    confidence = excluded.confidence,
+    entry_score = excluded.entry_score,
+    entry_grade = excluded.entry_grade,
+    exit_score = excluded.exit_score,
+    exit_grade = excluded.exit_grade,
+    holding_seconds = excluded.holding_seconds,
+    duration_class = excluded.duration_class,
+    significance = excluded.significance,
+    post_exit_confirmation = excluded.post_exit_confirmation,
+    metrics = excluded.metrics,
+    entry_reasons = excluded.entry_reasons,
+    exit_reasons = excluded.exit_reasons,
+    significance_reasons = excluded.significance_reasons,
+    warnings = excluded.warnings,
+    next_retry_at = excluded.next_retry_at,
+    attempt_count = least(public.exchange_trade_assessments.attempt_count + 1, 20),
+    evaluated_at = excluded.evaluated_at
+  where excluded.evaluated_at > public.exchange_trade_assessments.evaluated_at
+    and (
+      excluded.position_fingerprint <> public.exchange_trade_assessments.position_fingerprint
+      or (
+        case excluded.status
+          when 'ready' then 3
+          when 'insufficient_data' then 2
+          else 1
+        end
+        >=
+        case public.exchange_trade_assessments.status
+          when 'ready' then 3
+          when 'insufficient_data' then 2
+          else 1
+        end
+      )
+    );
+  get diagnostics v_upsert_count = row_count;
+  return v_upsert_count = 1;
+end
+$$;
+
+create or replace function public.fail_exchange_sync(
+  p_connection_id uuid,
+  p_user_id uuid,
+  p_lease_token uuid,
+  p_started_at timestamptz,
+  p_status text,
+  p_error_code text
+)
+returns boolean
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_updated uuid;
+begin
+  if p_status not in ('permission_changed', 'ip_mismatch', 'rate_limited', 'provider_unavailable', 'partial') then
+    raise exception 'invalid exchange failure status';
+  end if;
+  update public.exchange_connections connection
+  set status = p_status,
+      next_sync_at = case
+        when p_status in ('permission_changed', 'ip_mismatch') then now() + interval '24 hours'
+        when p_status = 'rate_limited' then now() + interval '30 minutes'
+        else now() + interval '1 hour'
+      end,
+      sync_lease_token = null,
+      sync_lease_until = null,
+      sync_failure_count = connection.sync_failure_count + 1,
+      last_error_code = left(coalesce(p_error_code, p_status), 80)
+  where connection.id = p_connection_id
+    and connection.user_id = p_user_id
+    and connection.sync_lease_token = p_lease_token
+  returning connection.id into v_updated;
+  if v_updated is null then return false; end if;
+  insert into public.exchange_sync_runs (
+    connection_id, user_id, status, started_at, error_code
+  )
+  values (
+    p_connection_id, p_user_id, p_status, p_started_at, left(coalesce(p_error_code, p_status), 80)
+  );
+  return true;
+end
+$$;
+
+create or replace function public.purge_account_application_data(p_user_id uuid)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_table_name text;
+  affected integer;
+  total_affected integer := 0;
+begin
+  foreach v_table_name in array array[
+    'exchange_connections',
+    'journals', 'push_alert_events', 'push_alert_presets', 'push_tokens',
+    'product_events', 'perpetual_scenario_monitors', 'subscriptions', 'oauth_provider_credentials',
+    'news_alert_preferences', 'news_alert_budgets'
+  ]
+  loop
+    if to_regclass('public.' || v_table_name) is not null
+       and exists (
+         select 1 from information_schema.columns
+         where table_schema = 'public' and table_name = v_table_name and column_name = 'user_id'
+       ) then
+      execute format('delete from public.%I where user_id = $1', v_table_name) using p_user_id;
+      get diagnostics affected = row_count;
+      total_affected := total_affected + affected;
+    end if;
+  end loop;
+
+  if to_regclass('public.billing_entitlement_events') is not null then
+    if exists (
+      select 1 from information_schema.columns
+      where table_schema = 'public' and table_name = 'billing_entitlement_events' and column_name = 'actor_user_id'
+    ) and exists (
+      select 1 from information_schema.columns
+      where table_schema = 'public' and table_name = 'billing_entitlement_events' and column_name = 'metadata'
+    ) then
+      execute $sql$
+        update public.billing_entitlement_events
+        set event_id = 'anonymized:' || id::text,
+            user_id = case when user_id = $1 then null else user_id end,
+            actor_user_id = case when actor_user_id = $1 then null else actor_user_id end,
+            metadata = metadata - 'user_id' - 'email'
+        where user_id = $1 or actor_user_id = $1
+      $sql$ using p_user_id;
+    else
+      update public.billing_entitlement_events
+      set event_id = 'anonymized:' || id::text,
+          user_id = null
+      where user_id = p_user_id;
+    end if;
+  end if;
+  if to_regclass('public.profiles') is not null then delete from public.profiles where id = p_user_id; end if;
+  return jsonb_build_object('deleted_rows', total_affected);
+end
+$$;
+
+revoke all on function public.set_exchange_updated_at() from public, anon, authenticated;
+revoke all on function public.enforce_journal_trade_position_owner() from public, anon, authenticated;
+revoke all on function public.exchange_user_has_coin_pro(uuid) from public, anon, authenticated;
+revoke all on function public.create_exchange_connection(
+  uuid, uuid, text, text, text, text, text, text, jsonb, text[], integer, timestamptz, timestamptz, text[], integer, text, text, text, integer
+) from public, anon, authenticated;
+revoke all on function public.disconnect_exchange_connection(uuid, uuid, boolean) from public, anon, authenticated;
+revoke all on function public.claim_exchange_connection(uuid, uuid, uuid) from public, anon, authenticated;
+revoke all on function public.claim_due_exchange_connections(integer, uuid) from public, anon, authenticated;
+revoke all on function public.commit_exchange_sync_batch(
+  uuid, uuid, uuid, timestamptz, text, text, text, jsonb, timestamptz, jsonb, jsonb, jsonb, jsonb, jsonb, text[]
+) from public, anon, authenticated;
+revoke all on function public.list_due_exchange_trade_assessment_positions(uuid, uuid, timestamptz, integer)
+  from public, anon, authenticated;
+revoke all on function public.upsert_exchange_trade_assessment(uuid, uuid, uuid, text, jsonb) from public, anon, authenticated;
+revoke all on function public.fail_exchange_sync(uuid, uuid, uuid, timestamptz, text, text) from public, anon, authenticated;
+revoke all on function public.purge_account_application_data(uuid) from public, anon, authenticated;
+
+grant execute on function public.set_exchange_updated_at() to service_role;
+grant execute on function public.enforce_journal_trade_position_owner() to service_role;
+grant execute on function public.exchange_user_has_coin_pro(uuid) to service_role;
+grant execute on function public.create_exchange_connection(
+  uuid, uuid, text, text, text, text, text, text, jsonb, text[], integer, timestamptz, timestamptz, text[], integer, text, text, text, integer
+) to service_role;
+grant execute on function public.disconnect_exchange_connection(uuid, uuid, boolean) to service_role;
+grant execute on function public.claim_exchange_connection(uuid, uuid, uuid) to service_role;
+grant execute on function public.claim_due_exchange_connections(integer, uuid) to service_role;
+grant execute on function public.commit_exchange_sync_batch(
+  uuid, uuid, uuid, timestamptz, text, text, text, jsonb, timestamptz, jsonb, jsonb, jsonb, jsonb, jsonb, text[]
+) to service_role;
+grant execute on function public.list_due_exchange_trade_assessment_positions(uuid, uuid, timestamptz, integer)
+  to service_role;
+grant execute on function public.upsert_exchange_trade_assessment(uuid, uuid, uuid, text, jsonb) to service_role;
+grant execute on function public.fail_exchange_sync(uuid, uuid, uuid, timestamptz, text, text) to service_role;
+grant execute on function public.purge_account_application_data(uuid) to service_role;
+
+-- Exchange runtime kill switch and canary-safe scheduled claims.
+create table if not exists public.exchange_feature_control (
+  id boolean primary key default true check (id),
+  operations_enabled boolean not null default false,
+  reason text not null default 'initial_lock' check (char_length(reason) between 1 and 120),
+  updated_at timestamptz not null default now()
+);
+
+alter table public.exchange_feature_control enable row level security;
+revoke all on table public.exchange_feature_control from public, anon, authenticated;
+grant select on table public.exchange_feature_control to service_role;
+
+insert into public.exchange_feature_control (id, operations_enabled, reason)
+values (true, false, 'initial_lock')
+on conflict (id) do nothing;
+
+drop trigger if exists set_exchange_feature_control_updated_at on public.exchange_feature_control;
+create trigger set_exchange_feature_control_updated_at
+before update on public.exchange_feature_control
+for each row execute function public.set_exchange_updated_at();
+
+create or replace function public.exchange_operations_enabled()
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select coalesce((
+    select control.operations_enabled
+    from public.exchange_feature_control control
+    where control.id
+  ), false)
+$$;
+
+create or replace function public.guard_exchange_connection_operations()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_enabled boolean := public.exchange_operations_enabled();
+begin
+  if tg_op = 'INSERT' then
+    if not v_enabled then
+      raise exception 'exchange operations disabled';
+    end if;
+    return new;
+  end if;
+
+  if v_enabled then
+    if old.sync_lease_token is not null
+      and new.sync_lease_token is null
+      and new.last_synced_at is distinct from old.last_synced_at
+      and new.status in ('ready', 'partial')
+    then
+      new.next_sync_at := new.last_synced_at + interval '10 minutes';
+    end if;
+    return new;
+  end if;
+
+  if new.status = 'disconnected' then
+    return new;
+  end if;
+
+  if old.sync_lease_token is not null
+    and new.sync_lease_token is null
+    and new.last_synced_at is not distinct from old.last_synced_at
+    and new.status in ('partial', 'permission_changed', 'ip_mismatch', 'rate_limited', 'provider_unavailable')
+  then
+    return new;
+  end if;
+
+  raise exception 'exchange operations disabled';
+end
+$$;
+
+drop trigger if exists guard_exchange_connection_operations on public.exchange_connections;
+create trigger guard_exchange_connection_operations
+before insert or update on public.exchange_connections
+for each row execute function public.guard_exchange_connection_operations();
+
+create or replace function public.claim_exchange_connection(
+  p_connection_id uuid,
+  p_user_id uuid,
+  p_lease_token uuid
+)
+returns boolean
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_claimed uuid;
+  v_has_coin_pro boolean;
+begin
+  if not public.exchange_operations_enabled() then
+    return false;
+  end if;
+  v_has_coin_pro := public.exchange_user_has_coin_pro(p_user_id);
+  if not v_has_coin_pro then
+    return false;
+  end if;
+  update public.exchange_connections connection
+  set status = 'syncing',
+      sync_lease_token = p_lease_token,
+      sync_lease_until = now() + interval '5 minutes',
+      last_error_code = null,
+      history_days = connection.history_days,
+      first_sync_from = connection.first_sync_from
+  where connection.id = p_connection_id
+    and connection.user_id = p_user_id
+    and connection.status <> 'disconnected'
+    and (connection.sync_lease_until is null or connection.sync_lease_until < now())
+    and not exists (
+      select 1
+      from public.account_deletion_requests deletion
+      where deletion.user_id = p_user_id
+        and deletion.status in ('pending', 'processing', 'failed')
+    )
+  returning connection.id into v_claimed;
+  return v_claimed is not null;
+end
+$$;
+
+drop function if exists public.claim_due_exchange_connections(integer, uuid);
+create or replace function public.claim_due_exchange_connections(
+  p_limit integer,
+  p_lease_token uuid,
+  p_allowed_user_ids uuid[]
+)
+returns table (
+  id uuid,
+  user_id uuid,
+  provider text,
+  history_days integer
+)
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if not public.exchange_operations_enabled() then
+    return;
+  end if;
+  return query
+  with ranked as (
+    select
+      connection.id,
+      connection.user_id,
+      row_number() over (
+        partition by connection.user_id
+        order by connection.created_at, connection.id
+      ) as connection_rank,
+      public.exchange_user_has_coin_pro(connection.user_id) as has_coin_pro
+    from public.exchange_connections connection
+    where connection.status <> 'disconnected'
+  ),
+  due as (
+    select connection.id
+    from public.exchange_connections connection
+    join ranked on ranked.id = connection.id
+    where ranked.has_coin_pro
+      and (p_allowed_user_ids is null or connection.user_id = any(p_allowed_user_ids))
+      and connection.next_sync_at <= now()
+      and (connection.sync_lease_until is null or connection.sync_lease_until < now())
+      and not exists (
+        select 1
+        from public.account_deletion_requests deletion
+        where deletion.user_id = connection.user_id
+          and deletion.status in ('pending', 'processing', 'failed')
+      )
+    order by connection.next_sync_at, connection.id
+    for update of connection skip locked
+    limit greatest(1, least(coalesce(p_limit, 8), 25))
+  ),
+  claimed as (
+    update public.exchange_connections connection
+    set status = 'syncing',
+        sync_lease_token = p_lease_token,
+        sync_lease_until = now() + interval '5 minutes',
+        last_error_code = null,
+        history_days = connection.history_days,
+        first_sync_from = connection.first_sync_from
+    from due
+    join ranked on ranked.id = due.id
+    where connection.id = due.id
+    returning connection.id, connection.user_id, connection.provider, connection.history_days
+  )
+  select claimed.id, claimed.user_id, claimed.provider, claimed.history_days
+  from claimed;
+end
+$$;
+
+revoke all on function public.exchange_operations_enabled() from public, anon, authenticated;
+revoke all on function public.guard_exchange_connection_operations() from public, anon, authenticated;
+revoke all on function public.claim_exchange_connection(uuid, uuid, uuid) from public, anon, authenticated;
+revoke all on function public.claim_due_exchange_connections(integer, uuid, uuid[]) from public, anon, authenticated;
+grant execute on function public.claim_exchange_connection(uuid, uuid, uuid) to service_role;
+grant execute on function public.claim_due_exchange_connections(integer, uuid, uuid[]) to service_role;
+
+comment on table public.exchange_feature_control is
+  'Operator-controlled, fail-closed exchange mutation gate. Environment flags can further restrict but never bypass it.';
+
+-- 20261129010000_event_watchlist.sql
+-- Account-owned event subscriptions are independent of the device's chart lists.
+create table public.event_radar_assets (
+  id text primary key,
+  enabled boolean not null default false
+);
+insert into public.event_radar_assets values ('btc', true);
+
+create table public.event_watchlist (
+  user_id uuid not null references auth.users(id) on delete cascade,
+  asset_id text not null references public.event_radar_assets(id),
+  created_at timestamptz not null default now(),
+  primary key (user_id, asset_id)
+);
+alter table public.event_radar_assets enable row level security;
+alter table public.event_watchlist enable row level security;
+revoke all on public.event_watchlist, public.event_radar_assets from public, anon, authenticated;
+grant select on public.event_watchlist to authenticated;
+create policy event_watchlist_owner_read on public.event_watchlist for select to authenticated
+  using (user_id = (select auth.uid()) and not exists (
+    select 1 from public.account_deletion_requests d
+    where d.user_id = (select auth.uid()) and d.status in ('pending','processing','failed')
+  ));
+
+-- The API checks membership. The database only accepts this service-only write
+-- function, serializes changes per owner, and independently enforces deletion.
+create function public.set_event_watch_asset(p_user_id uuid, p_asset_id text, p_enabled boolean, p_limit integer)
+returns text language plpgsql security definer set search_path = '' as $$
+begin
+  if p_user_id is null or p_enabled is null or p_limit is null or p_limit < 1 then return 'invalid'; end if;
+  perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(p_user_id::text, 719));
+  if exists (select 1 from public.account_deletion_requests d where d.user_id = p_user_id and d.status in ('pending','processing','failed')) then
+    return 'deletion_pending';
+  end if;
+  if not p_enabled then
+    delete from public.event_watchlist where user_id = p_user_id and asset_id = p_asset_id;
+    return 'ok';
+  end if;
+  if not exists (select 1 from public.event_radar_assets where id = p_asset_id and enabled) then return 'unsupported'; end if;
+  if exists (select 1 from public.event_watchlist where user_id = p_user_id and asset_id = p_asset_id) then return 'ok'; end if;
+  if (select count(*) from public.event_watchlist where user_id = p_user_id) >= p_limit then return 'limit'; end if;
+  insert into public.event_watchlist (user_id, asset_id) values (p_user_id, p_asset_id);
+  return 'ok';
+end
+$$;
+revoke all on function public.set_event_watch_asset(uuid,text,boolean,integer) from public, anon, authenticated;
+grant execute on function public.set_event_watch_asset(uuid,text,boolean,integer) to service_role;
+grant select on public.event_watchlist, public.event_radar_assets to service_role;
+
+create or replace function public.purge_account_application_data(p_user_id uuid)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_table_name text;
+  affected integer;
+  total_affected integer := 0;
+begin
+  foreach v_table_name in array array[
+    'exchange_connections',
+    'journals', 'push_alert_events', 'push_alert_presets', 'push_tokens',
+    'product_events', 'perpetual_scenario_monitors', 'subscriptions', 'oauth_provider_credentials',
+    'news_alert_preferences', 'news_alert_budgets', 'event_radar_notices', 'event_watchlist'
+  ]
+  loop
+    if to_regclass('public.' || v_table_name) is not null
+       and exists (
+         select 1 from information_schema.columns
+         where table_schema = 'public' and table_name = v_table_name and column_name = 'user_id'
+       ) then
+      execute format('delete from public.%I where user_id = $1', v_table_name) using p_user_id;
+      get diagnostics affected = row_count;
+      total_affected := total_affected + affected;
+    end if;
+  end loop;
+
+  if to_regclass('public.billing_entitlement_events') is not null then
+    if exists (
+      select 1 from information_schema.columns
+      where table_schema = 'public' and table_name = 'billing_entitlement_events' and column_name = 'actor_user_id'
+    ) and exists (
+      select 1 from information_schema.columns
+      where table_schema = 'public' and table_name = 'billing_entitlement_events' and column_name = 'metadata'
+    ) then
+      execute $sql$
+        update public.billing_entitlement_events
+        set event_id = 'anonymized:' || id::text,
+            user_id = case when user_id = $1 then null else user_id end,
+            actor_user_id = case when actor_user_id = $1 then null else actor_user_id end,
+            metadata = metadata - 'user_id' - 'email'
+        where user_id = $1 or actor_user_id = $1
+      $sql$ using p_user_id;
+    else
+      update public.billing_entitlement_events
+      set event_id = 'anonymized:' || id::text,
+          user_id = null
+      where user_id = p_user_id;
+    end if;
+  end if;
+  if to_regclass('public.profiles') is not null then delete from public.profiles where id = p_user_id; end if;
+  return jsonb_build_object('deleted_rows', total_affected);
+end
+$$;
+revoke all on function public.purge_account_application_data(uuid) from public, anon, authenticated;
+grant execute on function public.purge_account_application_data(uuid) to service_role;
+
+-- 20261129011000_event_radar_sources.sql
+-- Isolated development ledger. Legacy news collectors never enumerate these rows.
+create table public.event_radar_releases (
+  id uuid primary key default gen_random_uuid(),
+  source_id text not null,
+  external_id text not null,
+  asset_id text not null references public.event_radar_assets(id),
+  first_seen_at timestamptz not null,
+  unique(source_id, external_id)
+);
+create table public.event_radar_release_versions (
+  event_id uuid not null references public.event_radar_releases(id) on delete cascade,
+  version integer not null,
+  tag text not null,
+  source_url text not null,
+  published_at timestamptz not null,
+  source_updated_at timestamptz not null,
+  detected_at timestamptz not null,
+  change_kind text not null check (change_kind in ('first','metadata','tag_changed')),
+  live_observation boolean not null default false,
+  primary key(event_id, version)
+);
+create table public.event_radar_pool_windows (
+  asset_id text not null references public.event_radar_assets(id),
+  pool text not null,
+  start_at timestamptz not null, end_at timestamptz not null,
+  rune_per_asset numeric not null check (rune_per_asset > 0),
+  native_volume_rune numeric not null check (native_volume_rune >= 0),
+  observed_at timestamptz not null,
+  aggregated_until timestamptz not null check (aggregated_until >= end_at),
+  check (end_at - start_at = interval '5 minutes' and end_at <= observed_at),
+  primary key(pool, start_at, observed_at)
+);
+create table public.event_radar_source_state (
+  id text primary key, last_attempt timestamptz not null, last_success timestamptz,
+  ok boolean not null, error_code text, next_attempt_at timestamptz, cursor_page integer not null default 2
+);
+alter table public.event_radar_releases enable row level security;
+alter table public.event_radar_release_versions enable row level security;
+alter table public.event_radar_pool_windows enable row level security;
+alter table public.event_radar_source_state enable row level security;
+revoke all on public.event_radar_releases, public.event_radar_release_versions, public.event_radar_pool_windows, public.event_radar_source_state from public, anon, authenticated;
+grant select, insert, update, delete on public.event_radar_releases, public.event_radar_release_versions, public.event_radar_pool_windows, public.event_radar_source_state to service_role;
+
+create function public.store_event_radar_release(p_item jsonb, p_detected_at timestamptz)
+returns text language plpgsql security invoker set search_path = '' as $$
+declare
+  eid uuid;
+  previous public.event_radar_release_versions;
+  new_tag text := p_item->>'tag';
+  new_url text := p_item->>'url';
+  posted timestamptz := (p_item->>'published')::timestamptz;
+  updated timestamptz := (p_item->>'updated')::timestamptz;
+  change_kind text;
+begin
+  if (p_item->>'externalId') !~ '^[0-9]{1,20}$' or new_tag !~ '^v[0-9]+(\.[0-9]+){1,3}$'
+    or new_url <> 'https://github.com/bitcoin/bitcoin/releases/tag/' || new_tag then
+    raise exception 'invalid_release_metadata';
+  end if;
+  insert into public.event_radar_releases(source_id,external_id,asset_id,first_seen_at)
+    values ('bitcoin_core',p_item->>'externalId','btc',p_detected_at) on conflict do nothing;
+  select id into strict eid from public.event_radar_releases
+    where source_id = 'bitcoin_core' and external_id = p_item->>'externalId' for update;
+  select * into previous from public.event_radar_release_versions where event_id = eid order by version desc limit 1;
+  if previous.version is not null and updated <= previous.source_updated_at then
+    if updated = previous.source_updated_at and (new_tag <> previous.tag or posted <> previous.published_at) then return 'conflict'; end if;
+    return 'unchanged';
+  end if;
+  change_kind := case when previous.version is null then 'first' when new_tag <> previous.tag then 'tag_changed' else 'metadata' end;
+  insert into public.event_radar_release_versions values
+    (eid,coalesce(previous.version,0)+1,new_tag,new_url,posted,updated,p_detected_at,change_kind,coalesce((p_item->>'live')::boolean,false));
+  return change_kind;
+end
+$$;
+
+create function public.store_event_radar_window(p_window jsonb)
+returns void language plpgsql security invoker set search_path = '' as $$
+declare
+  latest public.event_radar_pool_windows;
+  start_time timestamptz := (p_window->>'start')::timestamptz;
+  price numeric := (p_window->>'price')::numeric;
+  volume numeric := (p_window->>'volume')::numeric;
+begin
+  perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('BTC.BTC:' || extract(epoch from start_time)::text, 723));
+  select * into latest from public.event_radar_pool_windows where pool = 'BTC.BTC' and start_at = start_time order by observed_at desc limit 1;
+  if latest.start_at is not null and latest.aggregated_until is not null and (latest.observed_at >= (p_window->>'observed')::timestamptz or (latest.rune_per_asset = price and latest.native_volume_rune = volume)) then return; end if;
+  insert into public.event_radar_pool_windows (asset_id,pool,start_at,end_at,rune_per_asset,native_volume_rune,observed_at,aggregated_until)
+    values ('btc','BTC.BTC',start_time,(p_window->>'end')::timestamptz,price,volume,(p_window->>'observed')::timestamptz,(p_window->>'aggregatedUntil')::timestamptz);
+end
+$$;
+
+create function public.read_event_radar_feed(p_asset text, p_limit integer, p_event uuid default null, p_details boolean default false)
+returns jsonb language sql stable security invoker set search_path = '' as $$
+with releases as (
+  select e.id, e.first_seen_at, v.* from public.event_radar_releases e
+  cross join lateral (select * from public.event_radar_release_versions where event_id=e.id order by version desc limit 1) v
+  where e.asset_id=p_asset and exists (select 1 from public.event_radar_assets where id=p_asset and enabled)
+    and (p_event is null or e.id=p_event)
+  order by v.published_at desc,e.id limit least(greatest(p_limit,1),50)
+), windows as (
+  select distinct on (start_at) * from public.event_radar_pool_windows
+  where asset_id=p_asset and pool='BTC.BTC' and aggregated_until>=end_at and exists (select 1 from public.event_radar_assets where id=p_asset and enabled)
+  order by start_at desc, observed_at desc limit 2
+)
+select jsonb_build_object(
+ 'releases', coalesce((select jsonb_agg(jsonb_build_object(
+   'id',r.id,'tag',r.tag,'sourceUrl',r.source_url,'publishedAt',r.published_at,'firstSeenAt',r.first_seen_at,
+   'sourceUpdatedAt',r.source_updated_at,'revision',r.version,
+   'history',coalesce((select jsonb_agg(jsonb_build_object('tag',v.tag,'change',v.change_kind,'detectedAt',v.detected_at,
+     'publishedAt',v.published_at,'sourceUpdatedAt',v.source_updated_at) order by v.version desc)
+     from public.event_radar_release_versions v where p_details and v.event_id=r.id),'[]'::jsonb)
+ ) order by r.published_at desc,r.id) from releases r),'[]'::jsonb),
+ 'window',(select jsonb_build_object('start',w.start_at,'end',w.end_at,'fetchedAt',w.observed_at,
+   'runePerAsset',w.rune_per_asset::text,'nativeVolumeRune',w.native_volume_rune::text,
+   'changePercent',case when p_details then (select round((w.rune_per_asset/prior.rune_per_asset-1)*100,6) from windows prior where prior.end_at=w.start_at) end)
+   from windows w order by w.start_at desc limit 1),
+ 'sources',coalesce((select jsonb_agg(jsonb_build_object('id',id,'lastAttempt',last_attempt,'lastSuccess',last_success,'ok',ok) order by id)
+   from public.event_radar_source_state),'[]'::jsonb))
+$$;
+revoke all on function public.store_event_radar_release(jsonb,timestamptz), public.store_event_radar_window(jsonb), public.read_event_radar_feed(text,integer,uuid,boolean) from public,anon,authenticated;
+grant execute on function public.store_event_radar_release(jsonb,timestamptz), public.store_event_radar_window(jsonb), public.read_event_radar_feed(text,integer,uuid,boolean) to service_role;
+
+alter table public.event_radar_source_state add column lease_id uuid, add column lease_until timestamptz,
+  add column page_etag text, add column covered_until timestamptz;
+
+create function public.claim_event_radar_source(p_source text)
+returns jsonb language plpgsql security invoker set search_path = '' as $$
+declare
+  claimed public.event_radar_source_state;
+begin
+  if p_source not in ('bitcoin_core','midgard_btc') then raise exception 'unknown source'; end if;
+  insert into public.event_radar_source_state as s (id,last_attempt,ok,lease_id,lease_until)
+    values (p_source,now(),false,gen_random_uuid(),now()+interval '2 minutes')
+  on conflict(id) do update set last_attempt=now(),lease_id=gen_random_uuid(),lease_until=now()+interval '2 minutes'
+    where (s.lease_until is null or s.lease_until <= now()) and (s.next_attempt_at is null or s.next_attempt_at <= now())
+  returning * into claimed;
+  if claimed.id is null then return null; end if;
+  return jsonb_build_object('lease',claimed.lease_id,'page',claimed.cursor_page,'etag',claimed.page_etag,'coveredUntil',claimed.covered_until);
+end
+$$;
+
+create function public.finish_event_radar_source(p_source text,p_lease uuid,p_result jsonb)
+returns boolean language plpgsql security invoker set search_path = '' as $$
+declare
+  item jsonb;
+  conflict_seen boolean := false;
+begin
+  perform 1 from public.event_radar_source_state where id=p_source and lease_id=p_lease and lease_until>now() for update;
+  if not found then return false; end if;
+  if p_result->>'error' is not null then
+    update public.event_radar_source_state set ok=false,error_code=left(p_result->>'error',80),
+      next_attempt_at=(p_result->>'retryAt')::timestamptz,lease_id=null,lease_until=null where id=p_source;
+    return true;
+  end if;
+  for item in select value from jsonb_array_elements(p_result->'items') loop
+    if p_source='bitcoin_core' then
+      if public.store_event_radar_release(item,(p_result->>'observed')::timestamptz) = 'conflict' then conflict_seen := true; end if;
+    else perform public.store_event_radar_window(item); end if;
+  end loop;
+  update public.event_radar_source_state set ok=not (conflict_seen or coalesce((p_result->>'gap')::boolean,false)),last_success=now(),
+    error_code=case when conflict_seen then 'source_conflict' when (p_result->>'gap')::boolean
+      then case when p_source='bitcoin_core' then 'history_gap' else 'window_gap' end end,
+    next_attempt_at=coalesce((p_result->>'retryAt')::timestamptz,now()+interval '5 minutes'),
+    cursor_page=coalesce((p_result->>'page')::integer,cursor_page),
+    page_etag=case when p_result ? 'etag' then p_result->>'etag' else page_etag end,
+    covered_until=coalesce((p_result->>'coveredUntil')::timestamptz,covered_until),lease_id=null,lease_until=null where id=p_source;
+  return true;
+end
+$$;
+revoke all on function public.claim_event_radar_source(text), public.finish_event_radar_source(text,uuid,jsonb) from public,anon,authenticated;
+grant execute on function public.claim_event_radar_source(text), public.finish_event_radar_source(text,uuid,jsonb) to service_role;
+
+-- Development delivery for a single explicitly designated account and Android installation.
+create table public.event_radar_alert_settings (
+  user_id uuid not null, asset_id text not null,
+  releases boolean not null, corrections boolean not null, minimum text not null check(minimum in ('normal','high')),
+  quiet_from smallint check(quiet_from between 0 and 23), quiet_to smallint check(quiet_to between 0 and 23),
+  check((quiet_from is null) = (quiet_to is null) and quiet_from is distinct from quiet_to or (quiet_from is null and quiet_to is null)),
+  changed_at timestamptz not null default now(), revision integer not null default 1,
+  primary key(user_id,asset_id),
+  foreign key(user_id,asset_id) references public.event_watchlist(user_id,asset_id) on delete cascade
+);
+create table public.event_radar_notices (
+  id uuid primary key default gen_random_uuid(), user_id uuid not null references auth.users(id) on delete cascade,
+  event_id uuid not null, version integer not null, token_id uuid references public.push_tokens(id) on delete set null,
+  replay boolean not null, receipt_secret uuid not null default gen_random_uuid(),
+  claimed_at timestamptz not null default now(), requested_at timestamptz, provider_accepted_at timestamptz, provider_ref text,
+  status text not null default 'requested' check(status in ('requested','accepted','failed','unknown','retry_pending')),
+  attempt_at timestamptz not null default now(), attempts smallint not null default 1,
+  retry_at timestamptz, prepared_token_hash bytea, prepared_registration_at timestamptz,
+  failure_code text, received_at timestamptz, opened_at timestamptz,
+  foreign key(event_id,version) references public.event_radar_release_versions(event_id,version),
+  unique(user_id,event_id,version,replay)
+);
+alter table public.event_radar_alert_settings enable row level security;
+alter table public.event_radar_notices enable row level security;
+revoke all on public.event_radar_alert_settings,public.event_radar_notices from public,anon,authenticated;
+grant select on public.event_radar_alert_settings to authenticated;
+create policy event_radar_read_alert_settings on public.event_radar_alert_settings for select to authenticated
+using (user_id = (select auth.uid()) and exists (select 1 from public.event_watchlist w where w.user_id=(select auth.uid()) and w.asset_id=event_radar_alert_settings.asset_id));
+grant select,insert,update on public.event_radar_alert_settings,public.event_radar_notices to service_role;
+
+create function public.set_event_radar_preferences(p_owner uuid,p_asset text,p_releases boolean,p_corrections boolean,p_minimum text,p_quiet_from integer,p_quiet_to integer,p_revision integer)
+returns text language plpgsql security definer set search_path='' as $$
+declare old_revision integer;
+begin
+  perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(p_owner::text,719));
+  if not exists(select 1 from public.event_watchlist w where w.user_id=p_owner and w.asset_id=p_asset)
+    or exists(select 1 from public.account_deletion_requests where user_id=p_owner and status in ('pending','processing','failed')) then return 'unavailable'; end if;
+  if (p_releases or p_corrections) and not public.exchange_user_has_coin_pro(p_owner) then return 'forbidden'; end if;
+  select revision into old_revision from public.event_radar_alert_settings where user_id=p_owner and asset_id=p_asset;
+  if p_revision is distinct from coalesce(old_revision,0) then return 'conflict'; end if;
+  insert into public.event_radar_alert_settings as s (user_id,asset_id,releases,corrections,minimum,quiet_from,quiet_to)
+    values(p_owner,p_asset,p_releases,p_corrections,p_minimum,p_quiet_from,p_quiet_to)
+  on conflict(user_id,asset_id) do update set releases=excluded.releases,corrections=excluded.corrections,minimum=excluded.minimum,
+    quiet_from=excluded.quiet_from,quiet_to=excluded.quiet_to,changed_at=now(),revision=s.revision+1;
+  return 'ok';
+end $$;
+
+create function public.claim_event_radar_notice(p_owner uuid,p_token uuid,p_replay_event uuid default null)
+returns jsonb language plpgsql security definer set search_path='' as $$
+declare
+  setting public.event_radar_alert_settings;
+  dest public.push_tokens;
+  v public.event_radar_release_versions;
+  notice public.event_radar_notices;
+  today date := (now() at time zone 'Asia/Seoul')::date;
+  local_hour integer := extract(hour from now() at time zone 'Asia/Seoul');
+begin
+  perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(p_owner::text,719));
+  update public.event_radar_notices set status='unknown',failure_code='worker_interrupted'
+    where user_id=p_owner and status='requested' and attempt_at<now()-interval '5 minutes';
+  if not public.exchange_user_has_coin_pro(p_owner) or exists(select 1 from public.account_deletion_requests
+      where user_id=p_owner and status in ('pending','processing','failed')) then return null; end if;
+  select s.* into setting from public.event_radar_alert_settings s join public.event_radar_assets a on a.id=s.asset_id and a.enabled
+    where s.user_id=p_owner and s.asset_id='btc' and s.minimum='normal' and (s.releases or s.corrections) for update of s;
+  if not found then return null; end if;
+  if setting.quiet_from < setting.quiet_to and local_hour >= setting.quiet_from and local_hour < setting.quiet_to
+    or setting.quiet_from > setting.quiet_to and (local_hour >= setting.quiet_from or local_hour < setting.quiet_to) then return null; end if;
+  select * into dest from public.push_tokens where id=p_token and user_id=p_owner and platform='android' and provider='fcm' and enabled and 'crypto'=any(markets) for update;
+  if not found then return null; end if;
+  select * into notice from public.event_radar_notices where user_id=p_owner and token_id=p_token and status='retry_pending'
+    and replay=(p_replay_event is not null) and (p_replay_event is null or event_id=p_replay_event) and retry_at<=now()
+    order by retry_at,id limit 1 for update;
+  if found then
+    update public.event_radar_notices set status='requested',attempt_at=now(),attempts=attempts+1 where id=notice.id;
+    select * into strict v from public.event_radar_release_versions where event_id=notice.event_id and version=notice.version;
+    return jsonb_build_object('id',notice.id,'receipt',notice.receipt_secret,'event',v.event_id,'tag',v.tag,'published',v.published_at,'change',v.change_kind);
+  end if;
+  select r.* into v from public.event_radar_release_versions r join public.event_radar_releases e on e.id=r.event_id
+    where e.asset_id=setting.asset_id and e.source_id='bitcoin_core'
+      and ((r.change_kind='first' and setting.releases) or (r.change_kind='tag_changed' and setting.corrections))
+      and not exists(select 1 from public.event_radar_release_versions newer where newer.event_id=r.event_id and newer.version>r.version and newer.change_kind='tag_changed')
+      and ((p_replay_event=r.event_id) or (p_replay_event is null and r.live_observation and
+        (case when r.change_kind='first' then r.published_at else r.source_updated_at end)
+          between greatest(setting.changed_at, now()-interval '1 hour') and now()))
+      and not exists(select 1 from public.event_radar_notices n where n.user_id=p_owner and n.event_id=r.event_id and n.version=r.version and n.replay=(p_replay_event is not null))
+    order by r.detected_at desc,r.version desc limit 1;
+  if not found then return null; end if;
+  insert into public.news_alert_budgets(user_id,market,budget_date) values(p_owner,'crypto',today) on conflict do nothing;
+  update public.news_alert_budgets set ordinary_count=ordinary_count+1,last_ordinary_claimed_at=now(),updated_at=now()
+    where user_id=p_owner and market='crypto' and budget_date=today and ordinary_count<2 and ordinary_count+critical_count<3
+      and (last_ordinary_claimed_at is null or last_ordinary_claimed_at<=now()-interval '6 hours');
+  if not found then return null; end if;
+  insert into public.event_radar_notices(user_id,event_id,version,token_id,replay) values(p_owner,v.event_id,v.version,p_token,p_replay_event is not null)
+    returning * into notice;
+  return jsonb_build_object('id',notice.id,'receipt',notice.receipt_secret,'event',v.event_id,'tag',v.tag,'published',v.published_at,
+    'change',v.change_kind);
+end $$;
+
+create function public.prepare_event_radar_send(p_id uuid,p_owner uuid,p_token uuid)
+returns text language plpgsql security definer set search_path='' as $$
+declare
+  active_token text;
+  registration timestamptz;
+  hour_now integer := extract(hour from now() at time zone 'Asia/Seoul');
+begin
+  select t.token,t.last_registered_at into active_token,registration from public.event_radar_notices n
+  join public.push_tokens t on t.id=n.token_id and t.user_id=n.user_id
+  join public.event_radar_release_versions v on v.event_id=n.event_id and v.version=n.version
+  join public.event_radar_releases e on e.id=n.event_id
+  join public.event_radar_alert_settings s on s.user_id=n.user_id and s.asset_id=e.asset_id
+  join public.event_radar_assets a on a.id=e.asset_id and a.enabled
+  where n.id=p_id and n.user_id=p_owner and n.token_id=p_token and n.status='requested'
+    and n.attempt_at>=now()-interval '2 minutes' and s.changed_at<=n.claimed_at
+    and t.enabled and t.platform='android' and t.provider='fcm' and 'crypto'=any(t.markets)
+    and public.exchange_user_has_coin_pro(n.user_id) and not exists(select 1 from public.account_deletion_requests d
+      where d.user_id=n.user_id and d.status in ('pending','processing','failed'))
+    and s.minimum='normal' and (v.change_kind='first' and s.releases or v.change_kind='tag_changed' and s.corrections)
+    and (s.quiet_from is null or (s.quiet_from<s.quiet_to and (hour_now<s.quiet_from or hour_now>=s.quiet_to))
+      or (s.quiet_from>s.quiet_to and hour_now<s.quiet_from and hour_now>=s.quiet_to))
+    and (n.replay or (case when v.change_kind='first' then v.published_at else v.source_updated_at end) between now()-interval '1 hour' and now())
+    and not exists(select 1 from public.event_radar_release_versions newer where newer.event_id=n.event_id and newer.version>v.version and newer.change_kind='tag_changed')
+  for update of n,t,s;
+  if found then update public.event_radar_notices set requested_at=coalesce(requested_at,now()),
+    prepared_token_hash=pg_catalog.sha256(convert_to(active_token,'UTF8')),prepared_registration_at=registration where id=p_id; end if;
+  return active_token;
+end $$;
+revoke all on function public.prepare_event_radar_send(uuid,uuid,uuid) from public,anon,authenticated;
+grant execute on function public.prepare_event_radar_send(uuid,uuid,uuid) to service_role;
+
+create function public.defer_event_radar_notice(p_id uuid,p_seconds integer)
+returns boolean language plpgsql security definer set search_path='' as $$
+begin
+  update public.event_radar_notices set status='retry_pending',failure_code='http_429',retry_at=now()+make_interval(secs=>greatest(p_seconds,60))
+    where id=p_id and status='requested' and attempts<3 and p_seconds between 0 and 86400;
+  return found;
+end $$;
+revoke all on function public.defer_event_radar_notice(uuid,integer) from public,anon,authenticated;
+grant execute on function public.defer_event_radar_notice(uuid,integer) to service_role;
+
+create function public.finish_event_radar_notice(p_id uuid,p_status text,p_ref text,p_code text)
+returns boolean language plpgsql security definer set search_path='' as $$
+begin
+  if p_status not in ('accepted','failed','unknown') or p_status='accepted' and (p_ref is null or p_ref !~ '^projects/[^/]+/messages/[^/]+$') then return false; end if;
+  update public.event_radar_notices set status=p_status,provider_accepted_at=case when p_status='accepted' then clock_timestamp() end,
+    provider_ref=case when p_status='accepted' then left(p_ref,512) end,failure_code=left(p_code,60) where id=p_id and status='requested';
+  if not found then return false; end if;
+  if p_status='failed' and p_code='UNREGISTERED' then
+    update public.push_tokens t set enabled=false from public.event_radar_notices n where n.id=p_id and t.id=n.token_id and t.user_id=n.user_id
+      and t.last_registered_at=n.prepared_registration_at and pg_catalog.sha256(convert_to(t.token,'UTF8'))=n.prepared_token_hash;
+  end if;
+  return true;
+end $$;
+
+create function public.ack_event_radar_notice(p_owner uuid,p_id uuid,p_secret uuid,p_kind text)
+returns boolean language plpgsql security definer set search_path='' as $$
+begin
+  if p_kind not in ('received','opened') then return false; end if;
+  update public.event_radar_notices n set received_at=case when p_kind='received' then coalesce(received_at,now()) else received_at end,
+    opened_at=case when p_kind='opened' then coalesce(opened_at,now()) else opened_at end
+    where n.id=p_id and n.user_id=p_owner and n.receipt_secret=p_secret
+      and exists(select 1 from public.push_tokens t where t.id=n.token_id and t.user_id=p_owner and t.enabled)
+      and not exists(select 1 from public.account_deletion_requests d where d.user_id=p_owner and d.status in ('pending','processing','failed'));
+  return found;
+end $$;
+revoke all on function public.set_event_radar_preferences(uuid,text,boolean,boolean,text,integer,integer,integer),public.claim_event_radar_notice(uuid,uuid,uuid),public.finish_event_radar_notice(uuid,text,text,text),public.ack_event_radar_notice(uuid,uuid,uuid,text) from public,anon,authenticated;
+grant execute on function public.set_event_radar_preferences(uuid,text,boolean,boolean,text,integer,integer,integer),public.claim_event_radar_notice(uuid,uuid,uuid),public.finish_event_radar_notice(uuid,text,text,text),public.ack_event_radar_notice(uuid,uuid,uuid,text) to service_role;
+
+-- 20261129090000_event_radar_official.sql
+-- Retain prior release UUIDs and all account-owned data.
+insert into public.event_radar_assets(id,enabled) values ('eth',true) on conflict do nothing;
+create table public.event_radar_source_catalog (
+ id text primary key, assets text[] not null, family text not null, interval_minutes integer not null check(interval_minutes>0), enabled boolean not null default true
+);
+insert into public.event_radar_source_catalog(id,assets,family,interval_minutes) values
+ ('bitcoin_core','{btc}','event',15),('geth_releases','{eth}','event',15),('bitcoin_security','{btc}','event',20),
+ ('geth_security','{eth}','event',15),('coinbase_status','{btc,eth}','event',5),
+ ('midgard_btc','{btc}','pool',5),('midgard_eth','{eth}','pool',5),('cftc_tff','{btc,eth}','oi',360);
+
+alter table public.event_radar_release_versions
+ add column facts jsonb not null default '{"kind":"release","importance":"normal"}',
+ add column source_event_at timestamptz;
+alter table public.event_radar_release_versions drop constraint event_radar_release_versions_change_kind_check;
+alter table public.event_radar_release_versions add check(change_kind in ('first','metadata','tag_changed','update','correction'));
+create table public.event_radar_links (
+ event_id uuid not null references public.event_radar_releases(id) on delete cascade, asset_id text not null references public.event_radar_assets(id),
+ primary key(event_id,asset_id)
+);
+insert into public.event_radar_links select id,asset_id from public.event_radar_releases;
+create index event_radar_links_by_asset on public.event_radar_links(asset_id,event_id);
+create table public.event_radar_oi (
+ asset_id text not null references public.event_radar_assets(id), report_date date not null, observed_at timestamptz not null,
+ contracts bigint not null check(contracts>=0), weekly_change bigint, primary key(asset_id,report_date,observed_at)
+);
+create table public.event_radar_analysis (
+ event_id uuid not null, version integer not null, mode text not null check(mode in ('ready','working','failed','done')),
+ lease uuid, retry_at timestamptz, attempts int not null default 0, model text, result jsonb, completed_at timestamptz,
+ primary key(event_id,version), foreign key(event_id,version) references public.event_radar_release_versions on delete cascade
+);
+alter table public.event_radar_source_catalog enable row level security;
+alter table public.event_radar_links enable row level security;
+alter table public.event_radar_oi enable row level security;
+alter table public.event_radar_analysis enable row level security;
+revoke all on public.event_radar_source_catalog,public.event_radar_links,public.event_radar_oi,public.event_radar_analysis from public,anon,authenticated;
+grant select,insert,update,delete on public.event_radar_source_catalog,public.event_radar_links,public.event_radar_oi,public.event_radar_analysis to service_role;
+
+create table public.event_radar_source_runs (
+ id bigint generated always as identity primary key, source_id text not null references public.event_radar_source_catalog,
+ started_at timestamptz not null, finished_at timestamptz not null, status text not null,
+ item_count int not null, gap_from timestamptz, gap_until timestamptz
+);
+create index event_radar_run_history on public.event_radar_source_runs(source_id,finished_at desc);
+alter table public.event_radar_source_runs enable row level security;
+revoke all on public.event_radar_source_runs from public,anon,authenticated;
+grant select,insert on public.event_radar_source_runs to service_role;
+grant usage,select on sequence public.event_radar_source_runs_id_seq to service_role;
+
+create table public.event_radar_observations (
+ id bigint generated always as identity primary key, source_id text not null references public.event_radar_source_catalog,
+ external_id text not null,subject text not null,source_at timestamptz not null,observed_at timestamptz not null,
+ url text not null,facts jsonb not null,unique(source_id,external_id,facts)
+);
+create index event_radar_observation_recent on public.event_radar_observations(source_id,source_at desc);
+alter table public.event_radar_observations enable row level security;
+revoke all on public.event_radar_observations from public,anon,authenticated;
+grant select,insert on public.event_radar_observations to service_role;
+grant usage,select on sequence public.event_radar_observations_id_seq to service_role;
+insert into public.event_radar_source_catalog(id,assets,family,interval_minutes) values ('dydx_funding','{btc,eth}','reference',30),('sec_nvda','{}','reference',360),('midgard_actions','{btc}','reference',15);
+create table public.event_radar_citations(external_id text primary key,url text not null,original_url text,first_seen_at timestamptz not null);
+alter table public.event_radar_citations enable row level security;
+revoke all on public.event_radar_citations from public,anon,authenticated;
+grant select,insert,update on public.event_radar_citations to service_role;
+insert into public.event_radar_source_catalog(id,assets,family,interval_minutes) values ('geth_citations','{eth}','citation',60);
+create or replace function public.store_event_radar_fact(p_source text,p_item jsonb,p_seen timestamptz)
+returns text language plpgsql security invoker set search_path='' as $$
+declare
+ ext text:=p_item->>'externalId'; tag_value text:=p_item->>'tag'; link text:=p_item->>'url'; fact jsonb:=p_item->'facts';
+ v_asset_ids text[]; old_assets text[]; eid uuid; prev public.event_radar_release_versions; change text;
+ pub timestamptz:=(p_item->>'published')::timestamptz; upd timestamptz:=(p_item->>'updated')::timestamptz;
+ fact_time timestamptz:=coalesce((p_item->>'sourceEventTime')::timestamptz,upd);
+begin
+ select array_agg(distinct x order by x) into v_asset_ids from jsonb_array_elements_text(p_item->'assets') x;
+ if not exists(select 1 from public.event_radar_source_catalog s where s.id=p_source and s.enabled and family='event' and cardinality(v_asset_ids)>0 and v_asset_ids<@s.assets)
+   or p_seen is null or fact->>'kind' is null or ext is null or length(ext)>240 or tag_value is null or length(tag_value)>180 or link is null or pub is null or upd is null or fact is null
+   or coalesce(fact->>'importance','') not in ('normal','high') or greatest(upd,pub,fact_time)>p_seen+interval '5 minutes'
+   then raise exception 'invalid_event_evidence'; end if;
+ if not (case p_source
+   when 'bitcoin_core' then ext~'^[0-9]+$' and tag_value~'^v[0-9]+(\.[0-9]+){1,3}$' and link='https://github.com/bitcoin/bitcoin/releases/tag/'||tag_value and fact->>'kind'='release'
+   when 'geth_releases' then ext~'^[0-9]+$' and tag_value~'^v[0-9]+(\.[0-9]+){1,3}$' and link='https://github.com/ethereum/go-ethereum/releases/tag/'||tag_value and fact->>'kind'='release'
+   when 'geth_security' then ext~'^GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}$' and link='https://github.com/ethereum/go-ethereum/security/advisories/'||ext and fact->>'kind'='advisory'
+   when 'bitcoin_security' then ext~'^/en/[0-9]{4}/[0-9]{2}/[0-9]{2}/[A-Za-z0-9-]+/$' and link='https://bitcoincore.org'||ext and fact->>'kind'='advisory'
+   when 'coinbase_status' then ext~'^[a-z0-9]{12}$' and link='https://status.coinbase.com/incidents/'||ext and fact->>'kind'='incident'
+   else false end) then raise exception 'unverified_event_source'; end if;
+ insert into public.event_radar_releases(source_id,external_id,asset_id,first_seen_at) values(p_source,ext,v_asset_ids[1],p_seen) on conflict do nothing;
+ select id into strict eid from public.event_radar_releases where source_id=p_source and external_id=ext for update;
+ select * into prev from public.event_radar_release_versions where event_id=eid order by version desc limit 1;
+ select array_agg(asset_id order by asset_id) into old_assets from public.event_radar_links where event_id=eid;
+ if prev.version is not null and upd<=prev.source_updated_at then
+   if upd=prev.source_updated_at and (fact<>prev.facts or pub<>prev.published_at or tag_value<>prev.tag or v_asset_ids is distinct from old_assets) then return 'conflict'; end if;
+   return 'unchanged';
+ end if;
+ change:=case when prev.version is null then 'first' when tag_value<>prev.tag and fact->>'kind'='release' then 'tag_changed'
+   when fact->>'status'='withdrawn' and fact->>'status' is distinct from prev.facts->>'status' then 'correction'
+   when fact->>'kind'='incident' and (fact->'timeline'->-1->'assets') is distinct from (prev.facts->'timeline'->-1->'assets') then 'update'
+   when fact->>'kind'='incident' and fact->'timeline'->-1->'highAssets' is distinct from prev.facts->'timeline'->-1->'highAssets' then 'update'
+   when (fact->>'status',fact->>'importance',v_asset_ids) is distinct from (prev.facts->>'status',prev.facts->>'importance',old_assets) then 'update' else 'metadata' end;
+ insert into public.event_radar_release_versions(event_id,version,tag,source_url,published_at,source_updated_at,detected_at,change_kind,live_observation,facts,source_event_at)
+ values(eid,coalesce(prev.version,0)+1,tag_value,link,pub,upd,p_seen,change,coalesce((p_item->>'live')::boolean,false),fact,fact_time);
+ delete from public.event_radar_links where event_id=eid and not(asset_id=any(v_asset_ids));
+ insert into public.event_radar_links select eid,unnest(v_asset_ids) on conflict do nothing;
+ return change;
+end $$;
+
+create or replace function public.claim_event_radar_source(p_source text)
+returns jsonb language plpgsql security invoker set search_path = '' as $$
+declare
+  claimed public.event_radar_source_state;
+begin
+  if not exists(select 1 from public.event_radar_source_catalog where id=p_source and enabled) then raise exception 'unknown source'; end if;
+  insert into public.event_radar_source_state as s (id,last_attempt,ok,lease_id,lease_until)
+    values (p_source,now(),false,gen_random_uuid(),now()+interval '2 minutes')
+  on conflict(id) do update set last_attempt=now(),lease_id=gen_random_uuid(),lease_until=now()+interval '2 minutes'
+    where (s.lease_until is null or s.lease_until <= now()) and (s.next_attempt_at is null or s.next_attempt_at <= now())
+  returning * into claimed;
+  if claimed.id is null then return null; end if;
+  return jsonb_build_object('lease',claimed.lease_id,'lastSuccess',claimed.last_success,'page',claimed.cursor_page,'etag',claimed.page_etag,'coveredUntil',claimed.covered_until);
+end
+$$;
+
+create function public.store_event_pool_for_asset(p_asset text,p_window jsonb)
+returns void language plpgsql security invoker set search_path = '' as $$
+declare
+  pool_name text:=case p_asset when 'btc' then 'BTC.BTC' when 'eth' then 'ETH.ETH' end;
+  latest public.event_radar_pool_windows;
+  start_time timestamptz := (p_window->>'start')::timestamptz;
+  price numeric := (p_window->>'price')::numeric;
+  volume numeric := (p_window->>'volume')::numeric;
+begin
+  perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(pool_name || ':' || extract(epoch from start_time)::text, 723));
+  select * into latest from public.event_radar_pool_windows where pool = pool_name and start_at = start_time order by observed_at desc limit 1;
+  if latest.start_at is not null and latest.aggregated_until is not null and (latest.observed_at >= (p_window->>'observed')::timestamptz or (latest.rune_per_asset = price and latest.native_volume_rune = volume)) then return; end if;
+  insert into public.event_radar_pool_windows (asset_id,pool,start_at,end_at,rune_per_asset,native_volume_rune,observed_at,aggregated_until)
+    values (p_asset,pool_name,start_time,(p_window->>'end')::timestamptz,price,volume,(p_window->>'observed')::timestamptz,(p_window->>'aggregatedUntil')::timestamptz);
+end
+$$;
+
+create or replace function public.finish_event_radar_source(p_source text,p_lease uuid,p_result jsonb)
+returns boolean language plpgsql security invoker set search_path = '' as $$
+declare
+  item jsonb; family_name text; poll_minutes int; prior_oi public.event_radar_oi;
+  conflict_seen boolean := false; started timestamptz;
+begin
+  select last_attempt into started from public.event_radar_source_state where id=p_source and lease_id=p_lease and lease_until>now() for update;
+  if not found then return false; end if;
+  if p_result->>'error' is not null then
+    insert into public.event_radar_source_runs(source_id,started_at,finished_at,status,item_count) values(p_source,started,clock_timestamp(),left(p_result->>'error',80),0);
+    update public.event_radar_source_state set ok=false,error_code=left(p_result->>'error',80),
+      next_attempt_at=(p_result->>'retryAt')::timestamptz,lease_id=null,lease_until=null where id=p_source;
+    return true;
+  end if;
+  select family,interval_minutes into strict family_name,poll_minutes from public.event_radar_source_catalog where id=p_source and enabled;
+  for item in select value from jsonb_array_elements(p_result->'items') loop
+    if family_name='event' then
+      if public.store_event_radar_fact(p_source,item,(p_result->>'observed')::timestamptz) = 'conflict' then conflict_seen := true; end if;
+    elsif family_name='pool' then perform public.store_event_pool_for_asset(case p_source when 'midgard_btc' then 'btc' when 'midgard_eth' then 'eth' end,item);
+    elsif family_name='citation' then
+      if item->>'id' !~ '^GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}$' or item->>'url' is distinct from 'https://github.com/advisories/'||(item->>'id')
+        or (item->>'original' is not null and item->>'original' is distinct from 'https://github.com/ethereum/go-ethereum/security/advisories/'||(item->>'id')) then raise exception 'invalid_citation'; end if;
+      insert into public.event_radar_citations(external_id,url,original_url,first_seen_at) values(item->>'id',item->>'url',item->>'original',(p_result->>'observed')::timestamptz)
+      on conflict(external_id) do update set original_url=excluded.original_url where public.event_radar_citations.original_url is distinct from excluded.original_url;
+    elsif family_name='reference' then
+      if (p_source='dydx_funding' and ((item->>'subject') not in ('btc','eth') or item->>'url' is distinct from 'https://indexer.dydx.trade/v4/historicalFunding/'||upper(item->>'subject')||'-USD?limit=2')) or (p_source='sec_nvda' and (item->>'subject'<>'sec:0001045810' or item->>'url' !~ '^https://www\.sec\.gov/Archives/edgar/data/1045810/'))
+        or (p_source='midgard_actions' and (item->>'subject'<>'btc' or item->>'url' !~ '^https://mempool\.space/tx/[a-f0-9]{64}$'))
+        then raise exception 'invalid_reference'; end if;
+      insert into public.event_radar_observations(source_id,external_id,subject,source_at,observed_at,url,facts)
+        values(p_source,item->>'id',item->>'subject',(item->>'at')::timestamptz,(p_result->>'observed')::timestamptz,item->>'url',item->'facts')
+        on conflict(source_id,external_id,facts) do nothing;
+    elsif family_name='oi' then
+      select * into prior_oi from public.event_radar_oi where asset_id=item->>'asset' and report_date=(item->>'date')::date order by observed_at desc limit 1;
+      if prior_oi.asset_id is null or (prior_oi.contracts,prior_oi.weekly_change) is distinct from ((item->>'contracts')::bigint,(item->>'change')::bigint) then
+        insert into public.event_radar_oi values(item->>'asset',(item->>'date')::date,(p_result->>'observed')::timestamptz,(item->>'contracts')::bigint,(item->>'change')::bigint);
+      end if;
+    end if;
+  end loop;
+  insert into public.event_radar_source_runs(source_id,started_at,finished_at,status,item_count,gap_from,gap_until)
+    values(p_source,started,clock_timestamp(),case when conflict_seen then 'source_conflict' when (p_result->>'gap')::boolean then 'partial' else 'stored' end,
+    jsonb_array_length(coalesce(p_result->'items','[]')),(p_result->>'gapFrom')::timestamptz,(p_result->>'gapUntil')::timestamptz);
+  update public.event_radar_source_state set ok=not (conflict_seen or coalesce((p_result->>'gap')::boolean,false)),last_success=now(),
+    error_code=case when conflict_seen then 'source_conflict' when (p_result->>'gap')::boolean
+      then case when p_source='bitcoin_core' then 'history_gap' else 'window_gap' end end,
+    next_attempt_at=coalesce((p_result->>'retryAt')::timestamptz,last_attempt + make_interval(mins=>poll_minutes)),
+    cursor_page=coalesce((p_result->>'page')::integer,cursor_page),
+    page_etag=case when p_result ? 'etag' then p_result->>'etag' else page_etag end,
+    covered_until=coalesce((p_result->>'coveredUntil')::timestamptz,covered_until),lease_id=null,lease_until=null where id=p_source;
+  return true;
+end
+$$;
+
+create or replace function public.event_radar_feed_v2(p_asset text,p_limit integer,p_event uuid,p_details boolean,p_sources text[])
+returns jsonb language sql stable security invoker set search_path='' as $$
+with released as (
+ select e.id,e.first_seen_at,e.source_id,v.* from public.event_radar_releases e
+ join public.event_radar_source_catalog s on s.id=e.source_id and s.enabled and s.id=any(p_sources)
+ join lateral(select * from public.event_radar_release_versions where event_id=e.id order by version desc limit 1) v on true
+ where (p_event is null or e.id=p_event) and exists(select 1 from public.event_radar_links l join public.event_radar_assets a on a.id=l.asset_id and a.enabled where l.event_id=e.id and (l.asset_id=p_asset or (p_event is not null and p_asset is null)))
+ order by greatest(v.published_at,coalesce(v.source_event_at,v.published_at)) desc,e.id limit greatest(1,least(p_limit,50))
+), selected as (select coalesce(p_asset,(select l.asset_id from released r join public.event_radar_links l on l.event_id=r.id join public.event_radar_assets a on a.id=l.asset_id and a.enabled order by l.asset_id limit 1)) asset),
+windows as (
+ select distinct on(w.start_at) w.* from public.event_radar_pool_windows w join selected x on x.asset=w.asset_id
+ join public.event_radar_source_catalog s on s.id='midgard_'||w.asset_id and s.enabled and s.id=any(p_sources)
+ where w.aggregated_until>=w.end_at order by w.start_at desc,w.observed_at desc limit 2
+)
+select jsonb_build_object('releases',coalesce((select jsonb_agg(jsonb_build_object(
+ 'id',r.id,'source',r.source_id,'tag',r.tag,'sourceUrl',r.source_url,'publishedAt',r.published_at,'firstSeenAt',r.first_seen_at,
+ 'activityAt',greatest(r.published_at,coalesce(r.source_event_at,r.published_at)),'sourceUpdatedAt',r.source_updated_at,'revision',r.version,'change',r.change_kind,'facts',r.facts,
+ 'assets',(select jsonb_agg(l.asset_id order by l.asset_id) from public.event_radar_links l join public.event_radar_assets a on a.id=l.asset_id and a.enabled where l.event_id=r.id),
+ 'citations',coalesce((select jsonb_agg(jsonb_build_object('url',c.url,'firstSeenAt',c.first_seen_at)) from public.event_radar_citations c
+ join public.event_radar_source_catalog cat on cat.id='geth_citations' and cat.enabled and cat.id=any(p_sources)
+ where r.source_id='geth_security' and c.original_url=r.source_url),'[]'::jsonb),
+ 'analysis',(select jsonb_build_object('state',j.mode,'result',j.result,'completedAt',j.completed_at,'model',j.model) from public.event_radar_analysis j where j.event_id=r.id and j.version=r.version),
+ 'history',coalesce((select jsonb_agg(jsonb_build_object('tag',h.tag,'change',h.change_kind,'detectedAt',h.detected_at,'publishedAt',h.published_at,'sourceUpdatedAt',h.source_updated_at,'facts',h.facts-'timeline') order by h.version desc)
+ from public.event_radar_release_versions h where h.event_id=r.id and (p_details or h.change_kind in ('correction','tag_changed') or exists (
+   select 1 from public.event_radar_release_versions k where k.event_id=h.event_id and k.version=h.version+1 and k.change_kind in ('correction','tag_changed')))),'[]'::jsonb))
+ order by greatest(r.published_at,coalesce(r.source_event_at,r.published_at)) desc,r.id) from released r),'[]'::jsonb),
+ 'window',(select jsonb_build_object('start',w.start_at,'end',w.end_at,'fetchedAt',w.observed_at,'runePerAsset',w.rune_per_asset::text,'nativeVolumeRune',w.native_volume_rune::text,
+ 'changePercent',case when p_details then (select round((w.rune_per_asset/p.rune_per_asset-1)*100,6) from windows p where p.end_at=w.start_at) end) from windows w order by w.start_at desc limit 1),
+ 'funding',(select jsonb_build_object('ticker',o.facts->>'ticker','rate',o.facts->>'rate','height',o.facts->>'height','at',o.source_at,'observed',o.observed_at) from public.event_radar_observations o
+ join selected x on x.asset=o.subject join public.event_radar_source_catalog s on s.id=o.source_id and s.enabled and s.id=any(p_sources)
+ where o.source_id='dydx_funding' order by o.source_at desc,o.observed_at desc limit 1),
+ 'positioning',(select jsonb_build_object('date',o.report_date,'observed',o.observed_at,'contracts',o.contracts,'change',o.weekly_change) from public.event_radar_oi o
+ join selected x on x.asset=o.asset_id join public.event_radar_source_catalog s on s.id='cftc_tff' and s.enabled and s.id=any(p_sources) order by o.report_date desc,o.observed_at desc limit 1),
+ 'sources',coalesce((select jsonb_agg(jsonb_build_object('id',c.id,'ok',coalesce(s.ok,false),'lastSuccess',s.last_success,'lastAttempt',s.last_attempt,'minutes',c.interval_minutes,'historyGap',exists(select 1 from public.event_radar_source_runs r where r.source_id=c.id and r.gap_from is not null)) order by c.id)
+ from public.event_radar_source_catalog c join selected x on x.asset=any(c.assets) left join public.event_radar_source_state s on s.id=c.id where c.enabled and c.id=any(p_sources)),'[]'::jsonb))
+$$;
+
+create function public.claim_event_radar_analysis(p_sources text[])
+returns jsonb language plpgsql security invoker set search_path='' as $$
+declare v public.event_radar_release_versions; job public.event_radar_analysis;
+begin
+ select r.* into v from public.event_radar_release_versions r join public.event_radar_releases e on e.id=r.event_id
+ join public.event_radar_source_catalog s on s.id=e.source_id and s.enabled and s.id=any(p_sources)
+ left join public.event_radar_analysis j on (j.event_id,j.version)=(r.event_id,r.version)
+ where (j.mode is null or j.mode<>'done' and j.retry_at<=now() and j.attempts<5) and
+ not exists(select 1 from public.event_radar_release_versions newer where newer.event_id=r.event_id and newer.version>r.version)
+ order by r.published_at desc,r.event_id limit 1 for update of r skip locked;
+ if not found then return null; end if;
+ insert into public.event_radar_analysis as j(event_id,version,mode,attempts,lease,retry_at) values(v.event_id,v.version,'working',1,gen_random_uuid(),now()+interval '3 minutes')
+ on conflict(event_id,version) do update set mode='working',attempts=j.attempts+1,lease=gen_random_uuid(),retry_at=now()+interval '3 minutes' returning * into job;
+ return jsonb_build_object('id',v.event_id,'revision',v.version,'lease',job.lease,'url',v.source_url,'facts',v.facts-'timeline','published',v.published_at,'tag',v.tag);
+end $$;
+create function public.finish_event_radar_analysis(p_id uuid,p_version integer,p_lease uuid,p_model text,p_result jsonb)
+returns boolean language plpgsql security invoker set search_path='' as $$
+begin
+ if p_result is not null and (jsonb_typeof(p_result)<>'object' or (p_result-array['impact','basis','counter'])<>'{}'::jsonb or
+ coalesce(p_result->>'impact','') not in ('positive','negative','mixed','pending') or coalesce(p_result->>'basis','') not in ('published_release','security_review','service_disruption','service_recovery','withdrawal') or
+ p_result->>'counter' is distinct from 'price_causality_unknown') then raise exception 'invalid_analysis'; end if;
+ update public.event_radar_analysis set mode=case when p_result is null then 'failed' else 'done' end,result=p_result,model=left(p_model,100),
+ completed_at=case when p_result is not null then now() end,retry_at=now()+interval '10 minutes',lease=null
+ where event_id=p_id and version=p_version and lease=p_lease and mode='working' and retry_at>now();
+ return found;
+end $$;
+alter table public.event_radar_alert_settings add column security_advisories boolean not null default false,add column exchange_incidents boolean not null default false;
+create function public.set_event_radar_preferences_v2(p_owner uuid,p_asset text,p_releases boolean,p_corrections boolean,p_minimum text,p_quiet_from integer,p_quiet_to integer,p_revision integer,p_security boolean,p_incidents boolean)
+returns text language plpgsql security definer set search_path='' as $$
+declare result text;
+begin
+ if (p_security or p_incidents) and not public.exchange_user_has_coin_pro(p_owner) then return 'forbidden'; end if;
+ result:=public.set_event_radar_preferences(p_owner,p_asset,p_releases,p_corrections,p_minimum,p_quiet_from,p_quiet_to,p_revision);
+ if result='ok' then update public.event_radar_alert_settings set security_advisories=p_security,exchange_incidents=p_incidents where user_id=p_owner and asset_id=p_asset; end if;
+ return result;
+end $$;
+create table public.event_radar_inbox(
+ id uuid primary key default gen_random_uuid(), user_id uuid not null references auth.users(id) on delete cascade,
+ event_id uuid not null, version integer not null, asset_id text not null, replay boolean not null,
+ delivered_at timestamptz not null default now(),read_at timestamptz,
+ unique(user_id,event_id,version,replay),foreign key(event_id,version) references public.event_radar_release_versions,
+ foreign key(user_id,asset_id) references public.event_watchlist on delete cascade);
+alter table public.event_radar_inbox enable row level security;
+revoke all on public.event_radar_inbox from public,anon,authenticated;
+grant select,insert,update on public.event_radar_inbox to service_role;
+create index event_radar_inbox_owner_date on public.event_radar_inbox(user_id,delivered_at desc);
+create view public.event_radar_eligible with (security_invoker=true) as
+ select s.user_id,s.asset_id,s.changed_at,e.source_id,r.event_id,r.version,r.tag,jsonb_set(r.facts,'{importance}',to_jsonb((case when r.facts->>'kind'='incident' and r.facts->'timeline'->-1 ? 'highAssets' and not ((r.facts->'timeline'->-1->'highAssets') ? s.asset_id) then 'normal' else r.facts->>'importance' end)::text)) as facts,r.change_kind,r.published_at,r.live_observation,
+ case when r.change_kind='first' then r.published_at else coalesce(r.source_event_at,r.source_updated_at) end as effective_at
+ from public.event_radar_alert_settings s join public.event_radar_assets a on a.id=s.asset_id and a.enabled
+ join public.event_radar_links l on l.asset_id=s.asset_id join public.event_radar_releases e on e.id=l.event_id
+ join public.event_radar_source_catalog c on c.id=e.source_id and c.enabled
+ join public.event_radar_release_versions r on r.event_id=e.id
+ where (s.minimum='normal' or (case when r.facts->>'kind'='incident' and r.facts->'timeline'->-1 ? 'highAssets' and not ((r.facts->'timeline'->-1->'highAssets') ? s.asset_id) then 'normal' else r.facts->>'importance' end)='high')
+ and case r.facts->>'kind' when 'release' then (s.releases and r.change_kind='first' or s.corrections and r.change_kind='tag_changed')
+ when 'advisory' then s.security_advisories and (r.change_kind in ('first','update') or s.corrections and r.change_kind='correction')
+ when 'incident' then s.exchange_incidents and (r.facts->'timeline'->-1->'assets') ? s.asset_id and (r.change_kind in ('first','update') or s.corrections and r.change_kind='correction') else false end
+ and (s.quiet_from is null or (s.quiet_from<s.quiet_to and extract(hour from now() at time zone 'Asia/Seoul') not between s.quiet_from and s.quiet_to-1)
+ or (s.quiet_from>s.quiet_to and extract(hour from now() at time zone 'Asia/Seoul') between s.quiet_to and s.quiet_from-1))
+ and not exists(select 1 from public.event_radar_release_versions n where n.event_id=r.event_id and n.version>r.version and n.change_kind<>'metadata')
+ and not exists(select 1 from public.account_deletion_requests d where d.user_id=s.user_id and d.status in ('pending','processing','failed'))
+ and public.exchange_user_has_coin_pro(s.user_id);
+revoke all on public.event_radar_eligible from public,anon,authenticated;
+grant select on public.event_radar_eligible to service_role;
+
+create function public.deliver_event_radar_inbox(p_sources text[],p_owner uuid default null,p_replay uuid default null)
+returns int language plpgsql security definer set search_path='' as $$
+declare item record; inserted int:=0; budget_day date:=(now() at time zone 'Asia/Seoul')::date; critical boolean; new_id uuid;
+begin
+ if p_replay is not null and p_owner is null then raise exception 'replay_requires_owner'; end if;
+ for item in select distinct on(q.user_id,q.event_id) q.* from public.event_radar_eligible q
+ where q.source_id=any(p_sources) and (p_owner is null or q.user_id=p_owner) and
+ (q.event_id=p_replay or p_replay is null and q.live_observation and q.effective_at between greatest(q.changed_at,now()-interval '1 hour') and now())
+ and not exists(select 1 from public.event_radar_inbox b where b.user_id=q.user_id and b.event_id=q.event_id and b.version=q.version and b.replay=(p_replay is not null))
+ and not exists(select 1 from public.news_alert_budgets b where b.user_id=q.user_id and b.market='crypto' and b.budget_date=budget_day and
+ (b.ordinary_count+b.critical_count>=3 or case when q.facts->>'importance'='high' then b.critical_count>=1 else b.ordinary_count>=2 or b.last_ordinary_claimed_at>now()-interval '6 hours' end))
+ order by q.user_id,q.event_id,q.asset_id limit 250
+ loop
+   perform pg_advisory_xact_lock(hashtextextended(item.user_id::text,719));
+   if not exists(select 1 from public.event_radar_eligible q where q.user_id=item.user_id and q.event_id=item.event_id and q.version=item.version and q.changed_at=item.changed_at) then continue; end if;
+   critical:=item.facts->>'importance'='high';
+   insert into public.news_alert_budgets(user_id,market,budget_date) values(item.user_id,'crypto',budget_day) on conflict do nothing;
+   perform 1 from public.news_alert_budgets where user_id=item.user_id and market='crypto' and budget_date=budget_day for update;
+   if not exists(select 1 from public.news_alert_budgets where user_id=item.user_id and market='crypto' and budget_date=budget_day and ordinary_count+critical_count<3 and
+     (critical and critical_count<1 or not critical and ordinary_count<2 and (last_ordinary_claimed_at is null or last_ordinary_claimed_at<=now()-interval '6 hours'))) then continue; end if;
+   insert into public.event_radar_inbox(user_id,event_id,version,asset_id,replay) values(item.user_id,item.event_id,item.version,item.asset_id,p_replay is not null) on conflict do nothing returning id into new_id;
+   if found then update public.news_alert_budgets set ordinary_count=ordinary_count+case when critical then 0 else 1 end,
+     critical_count=critical_count+case when critical then 1 else 0 end,last_ordinary_claimed_at=case when critical then last_ordinary_claimed_at else now() end,
+     last_critical_claimed_at=case when critical then now() else last_critical_claimed_at end,updated_at=now() where user_id=item.user_id and market='crypto' and budget_date=budget_day;
+     inserted:=inserted+1; end if;
+ end loop;
+ return inserted;
+end $$;
+
+create function public.read_event_radar_inbox(p_owner uuid,p_sources text[],p_open uuid default null)
+returns jsonb language plpgsql security definer set search_path='' as $$
+begin
+ if exists(select 1 from public.account_deletion_requests where user_id=p_owner and status in ('pending','processing','failed')) then return '[]'::jsonb; end if;
+ if p_open is not null then update public.event_radar_inbox b set read_at=coalesce(read_at,now()) from public.event_radar_releases e
+   join public.event_radar_source_catalog s on s.id=e.source_id and s.enabled and s.id=any(p_sources)
+   where b.event_id=e.id and b.id=p_open and b.user_id=p_owner; if not found then return null; end if; end if;
+ return (select coalesce(jsonb_agg(to_jsonb(x) order by x."deliveredAt" desc),'[]'::jsonb) from
+ (select b.id,b.event_id as "eventId",b.asset_id as asset,b.replay,b.delivered_at as "deliveredAt",b.read_at as "readAt",e.source_id as source,r.tag,r.change_kind as change,r.facts-'timeline'-'evidence' as facts
+ from public.event_radar_inbox b join public.event_radar_releases e on e.id=b.event_id join public.event_radar_source_catalog s on s.id=e.source_id and s.enabled and s.id=any(p_sources)
+ join public.event_radar_release_versions r on (r.event_id,r.version)=(b.event_id,b.version)
+ where b.user_id=p_owner order by b.delivered_at desc limit 50)x);
+end $$;
+
+create or replace function public.claim_event_radar_notice(p_owner uuid,p_token uuid,p_replay_event uuid default null)
+returns jsonb language plpgsql security definer set search_path='' as $$
+declare
+  setting public.event_radar_alert_settings;
+  dest public.push_tokens;
+  v public.event_radar_release_versions;
+  notice public.event_radar_notices;
+  today date := (now() at time zone 'Asia/Seoul')::date;
+  local_hour integer := extract(hour from now() at time zone 'Asia/Seoul');
+begin
+  perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(p_owner::text,719));
+  update public.event_radar_notices set status='unknown',failure_code='worker_interrupted'
+    where user_id=p_owner and status='requested' and attempt_at<now()-interval '5 minutes';
+  if not public.exchange_user_has_coin_pro(p_owner) or exists(select 1 from public.account_deletion_requests
+      where user_id=p_owner and status in ('pending','processing','failed')) then return null; end if;
+  select * into dest from public.push_tokens where id=p_token and user_id=p_owner and platform='android' and provider='fcm' and enabled and 'crypto'=any(markets) for update;
+  if not found then return null; end if;
+  select * into notice from public.event_radar_notices where user_id=p_owner and token_id=p_token and status='retry_pending'
+    and replay=(p_replay_event is not null) and (p_replay_event is null or event_id=p_replay_event) and retry_at<=now()
+    order by retry_at,id limit 1 for update;
+  if found then
+    update public.event_radar_notices set status='requested',attempt_at=now(),attempts=attempts+1 where id=notice.id;
+    select * into strict v from public.event_radar_release_versions where event_id=notice.event_id and version=notice.version;
+    return jsonb_build_object('id',notice.id,'receipt',notice.receipt_secret,'event',v.event_id,'tag',v.tag,'published',v.published_at,'kind',v.facts->>'kind','source',(select source_id from public.event_radar_releases where id=v.event_id),'change',v.change_kind);
+  end if;
+  if p_replay_event is not null then perform public.deliver_event_radar_inbox(array(select id from public.event_radar_source_catalog where enabled),p_owner,p_replay_event); end if;
+  select r.* into v from public.event_radar_inbox b join public.event_radar_release_versions r on (r.event_id,r.version)=(b.event_id,b.version)
+    where b.user_id=p_owner and b.replay=(p_replay_event is not null) and (p_replay_event is null or b.event_id=p_replay_event) and b.delivered_at>=now()-interval '1 hour'
+    and exists(select 1 from public.event_radar_eligible q where q.user_id=b.user_id and q.event_id=b.event_id and q.version=b.version and q.changed_at<=b.delivered_at)
+    and not exists(select 1 from public.event_radar_notices n where n.user_id=b.user_id and n.event_id=b.event_id and n.version=b.version and n.replay=b.replay)
+    order by (r.facts->>'importance'='high') desc,b.delivered_at desc limit 1;
+  if not found then return null; end if;
+  insert into public.event_radar_notices(user_id,event_id,version,token_id,replay) values(p_owner,v.event_id,v.version,p_token,p_replay_event is not null)
+    returning * into notice;
+  return jsonb_build_object('id',notice.id,'receipt',notice.receipt_secret,'event',v.event_id,'tag',v.tag,'published',v.published_at,'kind',v.facts->>'kind','source',(select source_id from public.event_radar_releases where id=v.event_id),
+    'change',v.change_kind);
+end $$;
+
+create or replace function public.prepare_event_radar_send(p_id uuid,p_owner uuid,p_token uuid)
+returns text language plpgsql security definer set search_path='' as $$
+declare
+  active_token text;
+  registration timestamptz;
+  hour_now integer := extract(hour from now() at time zone 'Asia/Seoul');
+begin
+  select t.token,t.last_registered_at into active_token,registration from public.event_radar_notices n
+  join public.push_tokens t on t.id=n.token_id and t.user_id=n.user_id
+  join public.event_radar_release_versions v on v.event_id=n.event_id and v.version=n.version
+  join public.event_radar_releases e on e.id=n.event_id
+  where n.id=p_id and n.user_id=p_owner and n.token_id=p_token and n.status='requested'
+    and n.attempt_at>=now()-interval '2 minutes' and t.enabled and t.platform='android' and t.provider='fcm' and 'crypto'=any(t.markets)
+    and exists(select 1 from public.event_radar_eligible q where q.user_id=n.user_id and q.event_id=n.event_id and q.version=n.version and q.changed_at<=n.claimed_at and
+      (n.replay or q.effective_at between now()-interval '1 hour' and now()))
+  for update of n,t;
+  if found then update public.event_radar_notices set requested_at=coalesce(requested_at,now()),
+    prepared_token_hash=pg_catalog.sha256(convert_to(active_token,'UTF8')),prepared_registration_at=registration where id=p_id; end if;
+  return active_token;
+end $$;
+revoke all on function public.prepare_event_radar_send(uuid,uuid,uuid) from public,anon,authenticated;
+grant execute on function public.prepare_event_radar_send(uuid,uuid,uuid) to service_role;
+
+
+revoke all on function public.store_event_radar_fact(text,jsonb,timestamptz), public.store_event_pool_for_asset(text,jsonb), public.event_radar_feed_v2(text,integer,uuid,boolean,text[]), public.claim_event_radar_analysis(text[]), public.finish_event_radar_analysis(uuid,integer,uuid,text,jsonb), public.set_event_radar_preferences_v2(uuid,text,boolean,boolean,text,integer,integer,integer,boolean,boolean), public.deliver_event_radar_inbox(text[],uuid,uuid), public.read_event_radar_inbox(uuid,text[],uuid) from public, anon, authenticated;
+grant execute on function public.store_event_radar_fact(text,jsonb,timestamptz), public.store_event_pool_for_asset(text,jsonb), public.event_radar_feed_v2(text,integer,uuid,boolean,text[]), public.claim_event_radar_analysis(text[]), public.finish_event_radar_analysis(uuid,integer,uuid,text,jsonb), public.set_event_radar_preferences_v2(uuid,text,boolean,boolean,text,integer,integer,integer,boolean,boolean), public.deliver_event_radar_inbox(text[],uuid,uuid), public.read_event_radar_inbox(uuid,text[],uuid) to service_role;
+create or replace function public.event_radar_dispatch_targets(p_sources text[],p_limit integer)
+returns table(owner_id uuid,device_id uuid) language sql stable security definer set search_path='' as $$
+ with candidates as (
+   select b.user_id,b.delivered_at,coalesce(n.token_id,fresh.id) device from public.event_radar_inbox b
+   join public.event_radar_releases e on e.id=b.event_id and e.source_id=any(p_sources)
+   join public.event_radar_eligible q on (q.user_id,q.event_id,q.version)=(b.user_id,b.event_id,b.version) and q.changed_at<=b.delivered_at
+   left join public.event_radar_notices n on (n.user_id,n.event_id,n.version)=(b.user_id,b.event_id,b.version) and not n.replay
+   left join lateral(select t.id from public.push_tokens t where t.user_id=b.user_id and t.enabled and t.platform='android' and t.provider='fcm' and 'crypto'=any(t.markets)
+     and (n.id is null or t.id=n.token_id) order by t.last_registered_at desc,t.id limit 1) fresh on true
+   where fresh.id is not null and not b.replay and b.delivered_at>=now()-interval '1 hour'
+   and q.effective_at between now()-interval '1 hour' and now()
+   and (n.id is null or n.status='retry_pending' and n.retry_at<=now())
+ ) select user_id,device from candidates group by user_id,device order by min(delivered_at),user_id limit greatest(1,least(p_limit,50))
+$$;
+revoke all on function public.event_radar_dispatch_targets(text[],integer) from public,anon,authenticated;
+grant execute on function public.event_radar_dispatch_targets(text[],integer) to service_role;
+
+-- Keep each announced fact, its asset and its notification budget tied to the same revision.
+alter table public.event_radar_inbox add column push_eligible boolean not null default true;
+
+create or replace function public.event_radar_feed_v2(p_asset text,p_limit integer,p_event uuid,p_details boolean,p_sources text[])
+returns jsonb language sql stable security invoker set search_path='' as $$
+with released as (
+ select e.id,e.first_seen_at,e.source_id,v.*,m.change_kind as material_change,case when m.change_kind='first' and m.facts->>'kind'<>'incident' then m.published_at else coalesce(m.source_event_at,m.published_at) end as activity_at from public.event_radar_releases e
+ join public.event_radar_source_catalog s on s.id=e.source_id and s.enabled and s.id=any(p_sources)
+ join lateral(select * from public.event_radar_release_versions where event_id=e.id order by version desc limit 1) v on true
+ join lateral(select * from public.event_radar_release_versions where event_id=e.id and change_kind<>'metadata' order by version desc limit 1) m on true
+ where (p_event is null or e.id=p_event) and exists(select 1 from public.event_radar_links l join public.event_radar_assets a on a.id=l.asset_id and a.enabled where l.event_id=e.id and (l.asset_id=p_asset or (p_event is not null and p_asset is null)))
+ order by activity_at desc,e.id limit greatest(1,least(p_limit,50))
+), selected as (select coalesce(p_asset,(select l.asset_id from released r join public.event_radar_links l on l.event_id=r.id join public.event_radar_assets a on a.id=l.asset_id and a.enabled order by l.asset_id limit 1)) asset),
+windows as (
+ select distinct on(w.start_at) w.* from public.event_radar_pool_windows w join selected x on x.asset=w.asset_id
+ join public.event_radar_source_catalog s on s.id='midgard_'||w.asset_id and s.enabled and s.id=any(p_sources)
+ where w.aggregated_until>=w.end_at order by w.start_at desc,w.observed_at desc limit 2
+)
+select jsonb_build_object('selectedAsset',(select asset from selected),'releases',coalesce((select jsonb_agg(jsonb_build_object(
+ 'id',r.id,'source',r.source_id,'tag',r.tag,'sourceUrl',r.source_url,'publishedAt',r.published_at,'firstSeenAt',r.first_seen_at,
+ 'activityAt',r.activity_at,'materialChange',r.material_change,'hadCorrection',exists(select 1 from public.event_radar_release_versions rev where rev.event_id=r.id and rev.change_kind='correction'),'sourceUpdatedAt',r.source_updated_at,'revision',r.version,'change',r.change_kind,'facts',r.facts,
+ 'assets',(select jsonb_agg(l.asset_id order by l.asset_id) from public.event_radar_links l join public.event_radar_assets a on a.id=l.asset_id and a.enabled where l.event_id=r.id),
+ 'citations',coalesce((select jsonb_agg(jsonb_build_object('url',c.url,'firstSeenAt',c.first_seen_at)) from public.event_radar_citations c
+ join public.event_radar_source_catalog cat on cat.id='geth_citations' and cat.enabled and cat.id=any(p_sources)
+ where r.source_id='geth_security' and c.original_url=r.source_url),'[]'::jsonb),
+ 'analysis',(select jsonb_build_object('state',j.mode,'result',j.result,'completedAt',j.completed_at,'model',j.model) from public.event_radar_analysis j where j.event_id=r.id and j.version=r.version),
+ 'history',coalesce((select jsonb_agg(jsonb_build_object('tag',h.tag,'change',h.change_kind,'detectedAt',h.detected_at,'publishedAt',h.published_at,'sourceUpdatedAt',h.source_updated_at,'facts',h.facts-'timeline') order by h.version desc)
+ from public.event_radar_release_versions h where h.event_id=r.id and (p_details or h.change_kind in ('correction','tag_changed') or exists (
+   select 1 from public.event_radar_release_versions k where k.event_id=h.event_id and k.version=h.version+1 and k.change_kind in ('correction','tag_changed')))),'[]'::jsonb))
+ order by r.activity_at desc,r.id) from released r),'[]'::jsonb),
+ 'window',(select jsonb_build_object('start',w.start_at,'end',w.end_at,'fetchedAt',w.observed_at,'runePerAsset',w.rune_per_asset::text,'nativeVolumeRune',w.native_volume_rune::text,
+ 'changePercent',case when p_details then (select round((w.rune_per_asset/p.rune_per_asset-1)*100,6) from windows p where p.end_at=w.start_at) end) from windows w order by w.start_at desc limit 1),
+ 'funding',(select jsonb_build_object('ticker',o.facts->>'ticker','rate',o.facts->>'rate','height',o.facts->>'height','at',o.source_at,'observed',o.observed_at) from public.event_radar_observations o
+ join selected x on x.asset=o.subject join public.event_radar_source_catalog s on s.id=o.source_id and s.enabled and s.id=any(p_sources)
+ where o.source_id='dydx_funding' order by o.source_at desc,o.observed_at desc limit 1),
+ 'positioning',(select jsonb_build_object('date',o.report_date,'observed',o.observed_at,'contracts',o.contracts,'change',o.weekly_change) from public.event_radar_oi o
+ join selected x on x.asset=o.asset_id join public.event_radar_source_catalog s on s.id='cftc_tff' and s.enabled and s.id=any(p_sources) order by o.report_date desc,o.observed_at desc limit 1),
+ 'sources',coalesce((select jsonb_agg(jsonb_build_object('id',c.id,'ok',coalesce(s.ok,false),'lastSuccess',s.last_success,'lastAttempt',s.last_attempt,'minutes',c.interval_minutes,'historyGap',exists(select 1 from public.event_radar_source_runs r where r.source_id=c.id and r.gap_from is not null)) order by c.id)
+ from public.event_radar_source_catalog c join selected x on x.asset=any(c.assets) left join public.event_radar_source_state s on s.id=c.id where c.enabled and c.id=any(p_sources)),'[]'::jsonb))
+$$;
+
+create or replace function public.finish_event_radar_analysis(p_id uuid,p_version integer,p_lease uuid,p_model text,p_result jsonb)
+returns boolean language plpgsql security invoker set search_path='' as $$
+begin
+ if p_result is not null and (jsonb_typeof(p_result)<>'object' or (p_result-array['impact','basis','counter'])<>'{}'::jsonb or
+ coalesce(p_result->>'impact','') not in ('positive','negative','mixed','pending') or coalesce(p_result->>'basis','') not in ('published_release','security_review','service_disruption','service_recovery','incident_review','withdrawal') or
+ p_result->>'counter' is distinct from 'price_causality_unknown') then raise exception 'invalid_analysis'; end if;
+ if p_result is not null and exists(select 1 from public.event_radar_release_versions v where v.event_id=p_id and v.version=p_version and v.facts->>'status'='postmortem') and
+   (p_result->>'basis'<>'incident_review' or p_result->>'impact'<>'pending') then raise exception 'invalid_analysis'; end if;
+ update public.event_radar_analysis set mode=case when p_result is null then 'failed' else 'done' end,result=p_result,model=left(p_model,100),
+ completed_at=case when p_result is not null then now() end,retry_at=now()+interval '10 minutes',lease=null
+ where event_id=p_id and version=p_version and lease=p_lease and mode='working' and retry_at>now();
+ return found;
+end $$;
+
+update public.event_radar_analysis j set mode='failed',attempts=0,retry_at=now(),lease=null,completed_at=null,model=null,result=null
+ from public.event_radar_release_versions v where (v.event_id,v.version)=(j.event_id,j.version) and v.facts->>'status'='postmortem'
+ and j.mode='done' and j.result->>'basis' is distinct from 'incident_review';
+
+create or replace function public.claim_event_radar_analysis(p_sources text[])
+returns jsonb language plpgsql security invoker set search_path='' as $$
+declare v public.event_radar_release_versions; job public.event_radar_analysis;
+begin
+ select r.* into v from public.event_radar_release_versions r join public.event_radar_releases e on e.id=r.event_id
+ join public.event_radar_source_catalog s on s.id=e.source_id and s.enabled and s.id=any(p_sources)
+ left join public.event_radar_analysis j on (j.event_id,j.version)=(r.event_id,r.version)
+ where (j.mode is null or j.mode<>'done' and j.retry_at<=now() and j.attempts<5) and
+ not exists(select 1 from public.event_radar_release_versions newer where newer.event_id=r.event_id and newer.version>r.version)
+ order by (select case when m.change_kind='first' and m.facts->>'kind'<>'incident' then m.published_at else coalesce(m.source_event_at,m.published_at) end
+   from public.event_radar_release_versions m where m.event_id=r.event_id and m.change_kind<>'metadata' order by m.version desc limit 1) desc,r.event_id limit 1 for update of r skip locked;
+ if not found then return null; end if;
+ insert into public.event_radar_analysis as j(event_id,version,mode,attempts,lease,retry_at) values(v.event_id,v.version,'working',1,gen_random_uuid(),now()+interval '3 minutes')
+ on conflict(event_id,version) do update set mode='working',attempts=j.attempts+1,lease=gen_random_uuid(),retry_at=now()+interval '3 minutes' returning * into job;
+ return jsonb_build_object('id',v.event_id,'revision',v.version,'lease',job.lease,'url',v.source_url,'facts',v.facts-'timeline','published',v.published_at,'tag',v.tag);
+end $$;
+
+create or replace view public.event_radar_eligible with (security_invoker=true) as
+ select s.user_id,s.asset_id,s.changed_at,e.source_id,r.event_id,r.version,r.tag,jsonb_set(r.facts,'{importance}',to_jsonb((case when r.facts->>'kind'='incident' and r.facts->'timeline'->-1 ? 'highAssets' and not ((r.facts->'timeline'->-1->'highAssets') ? s.asset_id) then 'normal' else r.facts->>'importance' end)::text)) as facts,r.change_kind,r.published_at,r.live_observation,
+ case when r.change_kind='first' then r.published_at else coalesce(r.source_event_at,r.source_updated_at) end as effective_at
+ from public.event_radar_alert_settings s join public.event_radar_assets a on a.id=s.asset_id and a.enabled
+ join public.event_radar_links l on l.asset_id=s.asset_id join public.event_radar_releases e on e.id=l.event_id
+ join public.event_radar_source_catalog c on c.id=e.source_id and c.enabled
+ join public.event_radar_release_versions r on r.event_id=e.id
+ where (s.minimum='normal' or (case when r.facts->>'kind'='incident' and r.facts->'timeline'->-1 ? 'highAssets' and not ((r.facts->'timeline'->-1->'highAssets') ? s.asset_id) then 'normal' else r.facts->>'importance' end)='high' or r.change_kind in ('update','correction','tag_changed') and exists(select 1 from public.event_radar_inbox prev where prev.user_id=s.user_id and prev.event_id=r.event_id and prev.asset_id=s.asset_id and prev.version<r.version and not prev.replay))
+ and case r.facts->>'kind' when 'release' then (s.releases and r.change_kind='first' or s.corrections and r.change_kind='tag_changed')
+ when 'advisory' then s.security_advisories and (r.change_kind in ('first','update') or s.corrections and r.change_kind='correction')
+ when 'incident' then s.exchange_incidents and (r.facts->'timeline'->-1->'assets') ? s.asset_id and (r.change_kind in ('first','update') or s.corrections and r.change_kind='correction') else false end
+ and (s.quiet_from is null or (s.quiet_from<s.quiet_to and extract(hour from now() at time zone 'Asia/Seoul') not between s.quiet_from and s.quiet_to-1)
+ or (s.quiet_from>s.quiet_to and extract(hour from now() at time zone 'Asia/Seoul') between s.quiet_to and s.quiet_from-1))
+ and not exists(select 1 from public.event_radar_release_versions n where n.event_id=r.event_id and n.version>r.version and n.change_kind<>'metadata')
+ and not exists(select 1 from public.account_deletion_requests d where d.user_id=s.user_id and d.status in ('pending','processing','failed'))
+ and public.exchange_user_has_coin_pro(s.user_id);
+
+create or replace function public.deliver_event_radar_inbox(p_sources text[],p_owner uuid default null,p_replay uuid default null)
+returns int language plpgsql security definer set search_path='' as $$
+declare item record; inserted int:=0; budget_day date:=(now() at time zone 'Asia/Seoul')::date; critical boolean; can_push boolean; new_id uuid;
+begin
+ if p_replay is not null and p_owner is null then raise exception 'replay_requires_owner'; end if;
+ for item in select distinct on(q.user_id,q.event_id) q.* from public.event_radar_eligible q
+ where q.source_id=any(p_sources) and (p_owner is null or q.user_id=p_owner) and
+ (q.event_id=p_replay or p_replay is null and q.live_observation and q.effective_at between greatest(q.changed_at,now()-interval '1 hour') and now())
+ and not exists(select 1 from public.event_radar_inbox b where b.user_id=q.user_id and b.event_id=q.event_id and b.version=q.version and b.replay=(p_replay is not null))
+ and (exists(select 1 from public.event_radar_inbox prev where prev.user_id=q.user_id and prev.event_id=q.event_id and prev.version<q.version and prev.replay=(p_replay is not null)) or not exists(select 1 from public.news_alert_budgets b where b.user_id=q.user_id and b.market='crypto' and b.budget_date=budget_day and
+ (b.ordinary_count+b.critical_count>=3 or case when q.facts->>'importance'='high' then b.critical_count>=1 else b.ordinary_count>=2 or b.last_ordinary_claimed_at>now()-interval '6 hours' end)))
+ order by q.user_id,q.event_id,(q.facts->>'importance'='high') desc,q.effective_at desc,q.asset_id limit 250
+ loop
+   perform pg_advisory_xact_lock(hashtextextended(item.user_id::text,719));
+   if not exists(select 1 from public.event_radar_eligible q where q.user_id=item.user_id and q.event_id=item.event_id and q.version=item.version and q.asset_id=item.asset_id and q.changed_at=item.changed_at) then continue; end if;
+   critical:=item.facts->>'importance'='high';
+   insert into public.news_alert_budgets(user_id,market,budget_date) values(item.user_id,'crypto',budget_day) on conflict do nothing;
+   perform 1 from public.news_alert_budgets where user_id=item.user_id and market='crypto' and budget_date=budget_day for update;
+   can_push:=exists(select 1 from public.news_alert_budgets where user_id=item.user_id and market='crypto' and budget_date=budget_day and ordinary_count+critical_count<3 and
+     (critical and critical_count<1 or not critical and ordinary_count<2 and (last_ordinary_claimed_at is null or last_ordinary_claimed_at<=now()-interval '6 hours')));
+   if not can_push and not exists(select 1 from public.event_radar_inbox prev where prev.user_id=item.user_id and prev.event_id=item.event_id and prev.version<item.version and prev.replay=(p_replay is not null)) then continue; end if;
+   insert into public.event_radar_inbox(user_id,event_id,version,asset_id,replay,push_eligible) values(item.user_id,item.event_id,item.version,item.asset_id,p_replay is not null,can_push) on conflict do nothing returning id into new_id;
+   if found then
+     inserted:=inserted+1;
+     if can_push then update public.news_alert_budgets set ordinary_count=ordinary_count+case when critical then 0 else 1 end,
+     critical_count=critical_count+case when critical then 1 else 0 end,last_ordinary_claimed_at=case when critical then last_ordinary_claimed_at else now() end,
+     last_critical_claimed_at=case when critical then now() else last_critical_claimed_at end,updated_at=now() where user_id=item.user_id and market='crypto' and budget_date=budget_day;
+     end if;
+   end if;
+ end loop;
+ return inserted;
+end $$;
+
+create or replace function public.claim_event_radar_notice(p_owner uuid,p_token uuid,p_replay_event uuid default null)
+returns jsonb language plpgsql security definer set search_path='' as $$
+declare
+  setting public.event_radar_alert_settings;
+  dest public.push_tokens;
+  v public.event_radar_release_versions;
+  notice public.event_radar_notices;
+  today date := (now() at time zone 'Asia/Seoul')::date;
+  local_hour integer := extract(hour from now() at time zone 'Asia/Seoul');
+begin
+  perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(p_owner::text,719));
+  update public.event_radar_notices set status='unknown',failure_code='worker_interrupted'
+    where user_id=p_owner and status='requested' and attempt_at<now()-interval '5 minutes';
+  if not public.exchange_user_has_coin_pro(p_owner) or exists(select 1 from public.account_deletion_requests
+      where user_id=p_owner and status in ('pending','processing','failed')) then return null; end if;
+  select * into dest from public.push_tokens where id=p_token and user_id=p_owner and platform='android' and provider='fcm' and enabled and 'crypto'=any(markets) for update;
+  if not found then return null; end if;
+  select * into notice from public.event_radar_notices where user_id=p_owner and token_id=p_token and status='retry_pending'
+    and replay=(p_replay_event is not null) and (p_replay_event is null or event_id=p_replay_event) and retry_at<=now()
+    order by retry_at,id limit 1 for update;
+  if found then
+    update public.event_radar_notices set status='requested',attempt_at=now(),attempts=attempts+1 where id=notice.id returning * into notice;
+    select * into strict v from public.event_radar_release_versions where event_id=notice.event_id and version=notice.version;
+    return jsonb_build_object('id',notice.id,'bindingTime',floor(extract(epoch from dest.last_registered_at)*1000)::bigint,'attempts',notice.attempts,'receipt',notice.receipt_secret,'event',v.event_id,'asset',(select b.asset_id from public.event_radar_inbox b where (b.user_id,b.event_id,b.version,b.replay)=(notice.user_id,notice.event_id,notice.version,notice.replay)),'tag',v.tag,'published',v.published_at,'kind',v.facts->>'kind','source',(select source_id from public.event_radar_releases where id=v.event_id),'change',v.change_kind);
+  end if;
+  if p_replay_event is not null then perform public.deliver_event_radar_inbox(array(select id from public.event_radar_source_catalog where enabled),p_owner,p_replay_event); end if;
+  select r.* into v from public.event_radar_inbox b join public.event_radar_release_versions r on (r.event_id,r.version)=(b.event_id,b.version)
+    where b.user_id=p_owner and b.push_eligible and b.replay=(p_replay_event is not null) and (p_replay_event is null or b.event_id=p_replay_event) and b.delivered_at>=now()-interval '1 hour'
+    and exists(select 1 from public.event_radar_eligible q where q.user_id=b.user_id and q.event_id=b.event_id and q.version=b.version and q.asset_id=b.asset_id and q.changed_at<=b.delivered_at)
+    and not exists(select 1 from public.event_radar_notices n where n.user_id=b.user_id and n.event_id=b.event_id and n.version=b.version and n.replay=b.replay)
+    order by (r.facts->>'importance'='high') desc,b.delivered_at desc limit 1;
+  if not found then return null; end if;
+  insert into public.event_radar_notices(user_id,event_id,version,token_id,replay) values(p_owner,v.event_id,v.version,p_token,p_replay_event is not null)
+    returning * into notice;
+  return jsonb_build_object('id',notice.id,'bindingTime',floor(extract(epoch from dest.last_registered_at)*1000)::bigint,'attempts',notice.attempts,'receipt',notice.receipt_secret,'event',v.event_id,'asset',(select b.asset_id from public.event_radar_inbox b where (b.user_id,b.event_id,b.version,b.replay)=(notice.user_id,notice.event_id,notice.version,notice.replay)),'tag',v.tag,'published',v.published_at,'kind',v.facts->>'kind','source',(select source_id from public.event_radar_releases where id=v.event_id),
+    'change',v.change_kind);
+end $$;
+
+create or replace function public.prepare_event_radar_send(p_id uuid,p_owner uuid,p_token uuid)
+returns text language plpgsql security definer set search_path='' as $$
+declare
+  active_token text;
+  registration timestamptz;
+  hour_now integer := extract(hour from now() at time zone 'Asia/Seoul');
+begin
+  select t.token,t.last_registered_at into active_token,registration from public.event_radar_notices n
+  join public.push_tokens t on t.id=n.token_id and t.user_id=n.user_id
+  join public.event_radar_release_versions v on v.event_id=n.event_id and v.version=n.version
+  join public.event_radar_releases e on e.id=n.event_id
+  join public.event_radar_inbox b on (b.user_id,b.event_id,b.version,b.replay)=(n.user_id,n.event_id,n.version,n.replay) and b.push_eligible
+  where n.id=p_id and n.user_id=p_owner and n.token_id=p_token and n.status='requested'
+    and n.attempt_at>=now()-interval '2 minutes' and t.enabled and t.platform='android' and t.provider='fcm' and 'crypto'=any(t.markets)
+    and exists(select 1 from public.event_radar_eligible q where q.user_id=n.user_id and q.event_id=n.event_id and q.version=n.version and q.asset_id=b.asset_id and q.changed_at<=n.claimed_at and
+      (n.replay or q.effective_at between now()-interval '1 hour' and now()))
+  for update of n,t;
+  if found then update public.event_radar_notices set requested_at=coalesce(requested_at,now()),
+    prepared_token_hash=pg_catalog.sha256(convert_to(active_token,'UTF8')),prepared_registration_at=registration where id=p_id; end if;
+  return active_token;
+end $$;
+
+create or replace function public.event_radar_dispatch_targets(p_sources text[],p_limit integer)
+returns table(owner_id uuid,device_id uuid) language sql stable security definer set search_path='' as $$
+ with candidates as (
+   select b.user_id,b.delivered_at,coalesce(n.token_id,fresh.id) device from public.event_radar_inbox b
+   join public.event_radar_releases e on e.id=b.event_id and e.source_id=any(p_sources)
+   join public.event_radar_eligible q on (q.user_id,q.event_id,q.version)=(b.user_id,b.event_id,b.version) and q.asset_id=b.asset_id and q.changed_at<=b.delivered_at
+   left join public.event_radar_notices n on (n.user_id,n.event_id,n.version)=(b.user_id,b.event_id,b.version) and not n.replay
+   left join lateral(select t.id from public.push_tokens t where t.user_id=b.user_id and t.enabled and t.platform='android' and t.provider='fcm' and 'crypto'=any(t.markets)
+     and (n.id is null or t.id=n.token_id) order by t.last_registered_at desc,t.id limit 1) fresh on true
+   where b.push_eligible and fresh.id is not null and not b.replay and b.delivered_at>=now()-interval '1 hour'
+   and q.effective_at between now()-interval '1 hour' and now()
+   and (n.id is null or n.status='retry_pending' and n.retry_at<=now())
+ ) select user_id,device from candidates group by user_id,device order by min(delivered_at),user_id limit greatest(1,least(p_limit,50))
+$$;
+
+insert into public.event_radar_source_catalog(id,assets,family,interval_minutes) values
+ ('bitcoin_chain','{btc}','reference',10),('xstocks_nvda','{}','reference',360);
+
+create or replace function public.claim_event_radar_source(p_source text)
+returns jsonb language plpgsql security invoker set search_path = '' as $$
+declare
+  claimed public.event_radar_source_state;
+begin
+  if not exists(select 1 from public.event_radar_source_catalog where id=p_source and enabled) then raise exception 'unknown source'; end if;
+  insert into public.event_radar_source_state as s (id,last_attempt,ok,lease_id,lease_until)
+    values (p_source,now(),false,gen_random_uuid(),now()+interval '2 minutes')
+  on conflict(id) do update set last_attempt=now(),lease_id=gen_random_uuid(),lease_until=now()+interval '2 minutes'
+    where (s.lease_until is null or s.lease_until <= now()) and (s.next_attempt_at is null or s.next_attempt_at <= now())
+  returning * into claimed;
+  if claimed.id is null then return null; end if;
+  return jsonb_build_object('lease',claimed.lease_id,'lastSuccess',claimed.last_success,'page',claimed.cursor_page,'etag',claimed.page_etag,'coveredUntil',claimed.covered_until,'hashes',case when p_source='bitcoin_chain' then (select coalesce(jsonb_agg(sample.hash),'[]'::jsonb) from (
+     select candidates.hash from (select o.facts->>'hash' as hash,max(o.source_at) as latest from public.event_radar_observations o where o.source_id='midgard_actions' group by 1 order by latest desc limit 12) candidates
+     left join lateral(select obs.facts,obs.observed_at from public.event_radar_observations obs where obs.source_id='bitcoin_chain' and obs.external_id=candidates.hash order by obs.observed_at desc limit 1) prev on true
+     where prev.observed_at is null or (prev.facts->>'confirmations')::bigint<6 or (prev.facts->>'status'='not_found' and (prev.facts->>'retryAfter')::timestamptz<=now()) order by prev.observed_at nulls first,candidates.latest desc limit 2) sample) end);
+end
+$$;
+
+create or replace function public.finish_event_radar_source(p_source text,p_lease uuid,p_result jsonb)
+returns boolean language plpgsql security invoker set search_path = '' as $$
+declare
+  item jsonb; family_name text; poll_minutes int; prior_oi public.event_radar_oi;
+  conflict_seen boolean := false; started timestamptz;
+begin
+  select last_attempt into started from public.event_radar_source_state where id=p_source and lease_id=p_lease and lease_until>now() for update;
+  if not found then return false; end if;
+  if p_result->>'error' is not null then
+    insert into public.event_radar_source_runs(source_id,started_at,finished_at,status,item_count) values(p_source,started,clock_timestamp(),left(p_result->>'error',80),0);
+    update public.event_radar_source_state set ok=false,error_code=left(p_result->>'error',80),
+      next_attempt_at=(p_result->>'retryAt')::timestamptz,lease_id=null,lease_until=null where id=p_source;
+    return true;
+  end if;
+  select family,interval_minutes into strict family_name,poll_minutes from public.event_radar_source_catalog where id=p_source and enabled;
+  for item in select value from jsonb_array_elements(p_result->'items') loop
+    if family_name='event' then
+      if public.store_event_radar_fact(p_source,item,(p_result->>'observed')::timestamptz) = 'conflict' then conflict_seen := true; end if;
+    elsif family_name='pool' then perform public.store_event_pool_for_asset(case p_source when 'midgard_btc' then 'btc' when 'midgard_eth' then 'eth' end,item);
+    elsif family_name='citation' then
+      if item->>'id' !~ '^GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}$' or item->>'url' is distinct from 'https://github.com/advisories/'||(item->>'id')
+        or (item->>'original' is not null and item->>'original' is distinct from 'https://github.com/ethereum/go-ethereum/security/advisories/'||(item->>'id')) then raise exception 'invalid_citation'; end if;
+      insert into public.event_radar_citations(external_id,url,original_url,first_seen_at) values(item->>'id',item->>'url',item->>'original',(p_result->>'observed')::timestamptz)
+      on conflict(external_id) do update set original_url=excluded.original_url where public.event_radar_citations.original_url is distinct from excluded.original_url;
+    elsif family_name='reference' then
+      if (p_source='bitcoin_chain' and (item->>'subject' is distinct from 'btc' or item->>'id' !~ '^[0-9a-f]{64}$' or item->>'url' is distinct from 'https://mempool.space/tx/'||(item->>'id') or (item->'facts'->>'hash') is distinct from item->>'id')) or
+        (p_source='xstocks_nvda' and (item->>'subject' is distinct from 'xstocks:CH1436219195' or item->>'url' not in ('https://api.xstocks.fi/api/v2/public/assets/NVDAx','https://api.xstocks.fi/api/v2/public/corporate-actions/history?symbol=NVDAx&page=1&pageSize=25','https://api.xstocks.fi/api/v2/public/corporate-actions/upcoming?symbol=NVDAx&page=1&pageSize=25'))) or (p_source='dydx_funding' and ((item->>'subject') not in ('btc','eth') or item->>'url' is distinct from 'https://indexer.dydx.trade/v4/historicalFunding/'||upper(item->>'subject')||'-USD?limit=2')) or (p_source='sec_nvda' and (item->>'subject'<>'sec:0001045810' or item->>'url' !~ '^https://www\.sec\.gov/Archives/edgar/data/1045810/'))
+        or (p_source='midgard_actions' and (item->>'subject'<>'btc' or item->>'url' !~ '^https://mempool\.space/tx/[a-f0-9]{64}$'))
+        then raise exception 'invalid_reference'; end if;
+      insert into public.event_radar_observations(source_id,external_id,subject,source_at,observed_at,url,facts)
+        values(p_source,item->>'id',item->>'subject',(item->>'at')::timestamptz,(p_result->>'observed')::timestamptz,item->>'url',item->'facts')
+        on conflict(source_id,external_id,facts) do nothing;
+    elsif family_name='oi' then
+      select * into prior_oi from public.event_radar_oi where asset_id=item->>'asset' and report_date=(item->>'date')::date order by observed_at desc limit 1;
+      if prior_oi.asset_id is null or (prior_oi.contracts,prior_oi.weekly_change) is distinct from ((item->>'contracts')::bigint,(item->>'change')::bigint) then
+        insert into public.event_radar_oi values(item->>'asset',(item->>'date')::date,(p_result->>'observed')::timestamptz,(item->>'contracts')::bigint,(item->>'change')::bigint);
+      end if;
+    end if;
+  end loop;
+  insert into public.event_radar_source_runs(source_id,started_at,finished_at,status,item_count,gap_from,gap_until)
+    values(p_source,started,clock_timestamp(),case when conflict_seen then 'source_conflict' when (p_result->>'gap')::boolean then 'partial' else 'stored' end,
+    jsonb_array_length(coalesce(p_result->'items','[]')),(p_result->>'gapFrom')::timestamptz,(p_result->>'gapUntil')::timestamptz);
+  update public.event_radar_source_state set ok=not (conflict_seen or coalesce((p_result->>'gap')::boolean,false)),last_success=now(),
+    error_code=case when conflict_seen then 'source_conflict' when (p_result->>'gap')::boolean
+      then case when p_source='bitcoin_core' then 'history_gap' else 'window_gap' end end,
+    next_attempt_at=coalesce((p_result->>'retryAt')::timestamptz,last_attempt + make_interval(mins=>poll_minutes)),
+    cursor_page=coalesce((p_result->>'page')::integer,cursor_page),
+    page_etag=case when p_result ? 'etag' then p_result->>'etag' else page_etag end,
+    covered_until=coalesce((p_result->>'coveredUntil')::timestamptz,covered_until),lease_id=null,lease_until=null where id=p_source;
+  return true;
+end
+$$;
+
+create or replace function public.defer_event_radar_notice(p_id uuid,p_seconds integer)
+returns boolean language plpgsql security definer set search_path='' as $$
+begin
+  update public.event_radar_notices set status='retry_pending',failure_code='provider_retryable',retry_at=now()+make_interval(secs=>greatest(p_seconds,60))
+    where id=p_id and status='requested' and attempts<3 and (replay or claimed_at+interval '1 hour'>now()+make_interval(secs=>greatest(p_seconds,60))) and p_seconds between 0 and 86400;
+  return found;
+end $$;
+
+-- Server acknowledgement and client callback clocks are independent observations.
+alter table public.event_radar_notices add column client_received_at timestamptz, add column client_opened_at timestamptz;
+
+create function public.ack_event_radar_callback(p_owner uuid,p_id uuid,p_secret uuid,p_kind text,p_observed timestamptz)
+returns boolean language plpgsql security definer set search_path='' as $$
+begin
+  if not public.ack_event_radar_notice(p_owner,p_id,p_secret,p_kind) then return false; end if;
+  update public.event_radar_notices n set
+    client_received_at=case when p_kind='received' then coalesce(client_received_at,p_observed) else client_received_at end,
+    client_opened_at=case when p_kind='opened' then coalesce(client_opened_at,p_observed) else client_opened_at end
+  where n.id=p_id and p_observed between n.requested_at-interval '5 minutes' and now()+interval '5 minutes';
+  return true;
+end $$;
+revoke all on function public.ack_event_radar_callback(uuid,uuid,uuid,text,timestamptz) from public,anon,authenticated;
+grant execute on function public.ack_event_radar_callback(uuid,uuid,uuid,text,timestamptz) to service_role;
+
+create or replace function public.store_event_radar_fact(p_source text,p_item jsonb,p_seen timestamptz)
+returns text language plpgsql security invoker set search_path='' as $$
+declare
+ ext text:=p_item->>'externalId'; tag_value text:=p_item->>'tag'; link text:=p_item->>'url'; fact jsonb:=p_item->'facts';
+ v_asset_ids text[]; old_assets text[]; eid uuid; prev public.event_radar_release_versions; change text;
+ pub timestamptz:=(p_item->>'published')::timestamptz; upd timestamptz:=(p_item->>'updated')::timestamptz;
+ metadata_enrichment boolean:=false;
+ fact_time timestamptz:=coalesce((p_item->>'sourceEventTime')::timestamptz,upd);
+begin
+ select array_agg(distinct x order by x) into v_asset_ids from jsonb_array_elements_text(p_item->'assets') x;
+ if not exists(select 1 from public.event_radar_source_catalog s where s.id=p_source and s.enabled and family='event' and cardinality(v_asset_ids)>0 and v_asset_ids<@s.assets)
+   or p_seen is null or fact->>'kind' is null or ext is null or length(ext)>240 or tag_value is null or length(tag_value)>180 or link is null or pub is null or upd is null or fact is null
+   or coalesce(fact->>'importance','') not in ('normal','high') or greatest(upd,pub,fact_time)>p_seen+interval '5 minutes'
+   then raise exception 'invalid_event_evidence'; end if;
+ if not (case p_source
+   when 'bitcoin_core' then ext~'^[0-9]+$' and tag_value~'^v[0-9]+(\.[0-9]+){1,3}$' and link='https://github.com/bitcoin/bitcoin/releases/tag/'||tag_value and fact->>'kind'='release'
+   when 'geth_releases' then ext~'^[0-9]+$' and tag_value~'^v[0-9]+(\.[0-9]+){1,3}$' and link='https://github.com/ethereum/go-ethereum/releases/tag/'||tag_value and fact->>'kind'='release'
+   when 'geth_security' then ext~'^GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}$' and link='https://github.com/ethereum/go-ethereum/security/advisories/'||ext and fact->>'kind'='advisory'
+   when 'bitcoin_security' then ext~'^/en/[0-9]{4}/[0-9]{2}/[0-9]{2}/[A-Za-z0-9-]+/$' and link='https://bitcoincore.org'||ext and fact->>'kind'='advisory'
+   when 'coinbase_status' then ext~'^[a-z0-9]{12}$' and link='https://status.coinbase.com/incidents/'||ext and fact->>'kind'='incident'
+   else false end) then raise exception 'unverified_event_source'; end if;
+ insert into public.event_radar_releases(source_id,external_id,asset_id,first_seen_at) values(p_source,ext,v_asset_ids[1],p_seen) on conflict do nothing;
+ select id into strict eid from public.event_radar_releases where source_id=p_source and external_id=ext for update;
+ select * into prev from public.event_radar_release_versions where event_id=eid order by version desc limit 1;
+ select array_agg(asset_id order by asset_id) into old_assets from public.event_radar_links where event_id=eid;
+ if p_source='coinbase_status' and upd=prev.source_updated_at and pub=prev.published_at and tag_value=prev.tag and link=prev.source_url
+   and v_asset_ids=old_assets and fact-'timeline'=prev.facts-'timeline' and jsonb_array_length(fact->'timeline')>0
+   and not exists(select 1 from jsonb_array_elements(prev.facts->'timeline') el where el ? 'highAssets')
+   and not exists(select 1 from jsonb_array_elements(fact->'timeline') el where jsonb_typeof(el->'highAssets') is distinct from 'array')
+   and (select jsonb_agg(el-'highAssets' order by pos) from jsonb_array_elements(fact->'timeline') with ordinality points(el,pos))=prev.facts->'timeline' then
+   metadata_enrichment:=true;
+ end if;
+ if prev.version is not null and upd<=prev.source_updated_at and not metadata_enrichment then
+   if upd=prev.source_updated_at and (fact<>prev.facts or pub<>prev.published_at or tag_value<>prev.tag or v_asset_ids is distinct from old_assets) then return 'conflict'; end if;
+   return 'unchanged';
+ end if;
+ change:=case when metadata_enrichment then 'metadata' when prev.version is null then 'first' when tag_value<>prev.tag and fact->>'kind'='release' then 'tag_changed'
+   when fact->>'status'='withdrawn' and fact->>'status' is distinct from prev.facts->>'status' then 'correction'
+   when fact->>'kind'='incident' and (fact->'timeline'->-1->'assets') is distinct from (prev.facts->'timeline'->-1->'assets') then 'update'
+   when fact->>'kind'='incident' and fact->'timeline'->-1->'highAssets' is distinct from prev.facts->'timeline'->-1->'highAssets' then 'update'
+   when (fact->>'status',fact->>'importance',v_asset_ids) is distinct from (prev.facts->>'status',prev.facts->>'importance',old_assets) then 'update' else 'metadata' end;
+ insert into public.event_radar_release_versions(event_id,version,tag,source_url,published_at,source_updated_at,detected_at,change_kind,live_observation,facts,source_event_at)
+ values(eid,coalesce(prev.version,0)+1,tag_value,link,pub,upd,p_seen,change,not metadata_enrichment and coalesce((p_item->>'live')::boolean,false),fact,fact_time);
+ delete from public.event_radar_links where event_id=eid and not(asset_id=any(v_asset_ids));
+ insert into public.event_radar_links select eid,unnest(v_asset_ids) on conflict do nothing;
+ return change;
+end $$;
+
+-- Keep existing cryptocurrency slots available when following an issuer as well.
+alter table public.event_radar_assets add column if not exists market_scope text not null default 'crypto'
+  check (market_scope in ('crypto','stocks'));
+insert into public.event_radar_assets(id,enabled,market_scope) values ('nvda',true,'stocks')
+  on conflict(id) do update set market_scope=excluded.market_scope;
+update public.event_radar_source_catalog set assets='{nvda}', interval_minutes=5 where id='sec_nvda';
+update public.event_radar_source_state set next_attempt_at=last_attempt+interval '5 minutes'
+  where id='sec_nvda' and ok and lease_id is null and error_code is null
+    and next_attempt_at=last_attempt+interval '6 hours';
+
+create or replace function public.set_event_watch_asset(p_user_id uuid, p_asset_id text, p_enabled boolean, p_limit integer)
+returns text language plpgsql security definer set search_path = '' as $$
+begin
+  if p_user_id is null or p_enabled is null or p_limit is null or p_limit < 1 then return 'invalid'; end if;
+  perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(p_user_id::text, 719));
+  if exists (select 1 from public.account_deletion_requests d where d.user_id = p_user_id and d.status in ('pending','processing','failed')) then
+    return 'deletion_pending';
+  end if;
+  if not p_enabled then
+    delete from public.event_watchlist where user_id = p_user_id and asset_id = p_asset_id;
+    return 'ok';
+  end if;
+  if not exists (select 1 from public.event_radar_assets where id = p_asset_id and enabled) then return 'unsupported'; end if;
+  if exists (select 1 from public.event_watchlist where user_id = p_user_id and asset_id = p_asset_id) then return 'ok'; end if;
+  if (select count(*) from public.event_watchlist w
+      join public.event_radar_assets held on held.id=w.asset_id
+      join public.event_radar_assets requested on requested.id=p_asset_id and requested.market_scope=held.market_scope
+      where w.user_id=p_user_id) >= p_limit then return 'limit'; end if;
+  insert into public.event_watchlist (user_id, asset_id) values (p_user_id, p_asset_id);
+  return 'ok';
+end
+$$;
+
+-- Stable provider identifiers are mirrored in the client/worker asset catalog.
+alter table public.event_radar_source_catalog add column issuer_cik text, add column repository text;
+insert into public.event_radar_assets(id,enabled,market_scope) values
+ ('btc',true,'crypto'),
+ ('eth',true,'crypto'),
+ ('sol',true,'crypto'),
+ ('xrp',true,'crypto'),
+ ('bch',true,'crypto'),
+ ('ltc',true,'crypto'),
+ ('avax',true,'crypto'),
+ ('dot',true,'crypto'),
+ ('dash',true,'crypto'),
+ ('zec',true,'crypto'),
+ ('stx',true,'crypto'),
+ ('ada',true,'crypto'),
+ ('doge',true,'crypto'),
+ ('atom',true,'crypto'),
+ ('xlm',true,'crypto'),
+ ('fil',true,'crypto'),
+ ('nvda',true,'stocks'),
+ ('aapl',true,'stocks'),
+ ('msft',true,'stocks'),
+ ('googl',true,'stocks'),
+ ('amzn',true,'stocks'),
+ ('meta',true,'stocks'),
+ ('tsla',true,'stocks'),
+ ('avgo',true,'stocks'),
+ ('amd',true,'stocks'),
+ ('mu',true,'stocks'),
+ ('tsm',true,'stocks'),
+ ('asml',true,'stocks'),
+ ('intc',true,'stocks'),
+ ('qcom',true,'stocks'),
+ ('orcl',true,'stocks'),
+ ('crm',true,'stocks'),
+ ('nflx',true,'stocks'),
+ ('dis',true,'stocks'),
+ ('jpm',true,'stocks'),
+ ('bac',true,'stocks'),
+ ('v',true,'stocks'),
+ ('ma',true,'stocks'),
+ ('wmt',true,'stocks'),
+ ('cost',true,'stocks'),
+ ('ko',true,'stocks'),
+ ('pep',true,'stocks'),
+ ('lly',true,'stocks'),
+ ('jnj',true,'stocks'),
+ ('unh',true,'stocks'),
+ ('nvo',true,'stocks'),
+ ('cvx',true,'stocks'),
+ ('xom',true,'stocks'),
+ ('tte',true,'stocks'),
+ ('bhp',true,'stocks'),
+ ('ge',true,'stocks'),
+ ('cat',true,'stocks'),
+ ('ba',true,'stocks'),
+ ('shop',true,'stocks')
+on conflict(id) do nothing;
+update public.event_radar_source_catalog set assets=array['btc','eth','sol','xrp','bch','ltc','avax','dot','dash','zec','stx','ada','doge','atom','xlm','fil'] where id='coinbase_status';
+insert into public.event_radar_source_catalog(id,assets,family,interval_minutes,issuer_cik,repository) values
+ ('filings_nvda','{nvda}','reference',15,'0001045810',null),
+ ('filings_aapl','{aapl}','reference',15,'0000320193',null),
+ ('filings_msft','{msft}','reference',15,'0000789019',null),
+ ('filings_googl','{googl}','reference',15,'0001652044',null),
+ ('filings_amzn','{amzn}','reference',15,'0001018724',null),
+ ('filings_meta','{meta}','reference',15,'0001326801',null),
+ ('filings_tsla','{tsla}','reference',15,'0001318605',null),
+ ('filings_avgo','{avgo}','reference',15,'0001730168',null),
+ ('filings_amd','{amd}','reference',15,'0000002488',null),
+ ('filings_mu','{mu}','reference',15,'0000723125',null),
+ ('filings_tsm','{tsm}','reference',15,'0001046179',null),
+ ('filings_asml','{asml}','reference',15,'0000937966',null),
+ ('filings_intc','{intc}','reference',15,'0000050863',null),
+ ('filings_qcom','{qcom}','reference',15,'0000804328',null),
+ ('filings_orcl','{orcl}','reference',15,'0001341439',null),
+ ('filings_crm','{crm}','reference',15,'0001108524',null),
+ ('filings_nflx','{nflx}','reference',15,'0001065280',null),
+ ('filings_dis','{dis}','reference',15,'0001744489',null),
+ ('filings_jpm','{jpm}','reference',15,'0000019617',null),
+ ('filings_bac','{bac}','reference',15,'0000070858',null),
+ ('filings_v','{v}','reference',15,'0001403161',null),
+ ('filings_ma','{ma}','reference',15,'0001141391',null),
+ ('filings_wmt','{wmt}','reference',15,'0000104169',null),
+ ('filings_cost','{cost}','reference',15,'0000909832',null),
+ ('filings_ko','{ko}','reference',15,'0000021344',null),
+ ('filings_pep','{pep}','reference',15,'0000077476',null),
+ ('filings_lly','{lly}','reference',15,'0000059478',null),
+ ('filings_jnj','{jnj}','reference',15,'0000200406',null),
+ ('filings_unh','{unh}','reference',15,'0000731766',null),
+ ('filings_nvo','{nvo}','reference',15,'0000353278',null),
+ ('filings_cvx','{cvx}','reference',15,'0000093410',null),
+ ('filings_xom','{xom}','reference',15,'0002115436',null),
+ ('filings_tte','{tte}','reference',15,'0000879764',null),
+ ('filings_bhp','{bhp}','reference',15,'0000811809',null),
+ ('filings_ge','{ge}','reference',15,'0000040545',null),
+ ('filings_cat','{cat}','reference',15,'0000018230',null),
+ ('filings_ba','{ba}','reference',15,'0000012927',null),
+ ('filings_shop','{shop}','reference',15,'0001594805',null),
+ ('project_ltc','{ltc}','event',30,null,'litecoin-project/litecoin'),
+ ('project_doge','{doge}','event',30,null,'dogecoin/dogecoin'),
+ ('project_xlm','{xlm}','event',30,null,'stellar/stellar-core'),
+ ('project_ada','{ada}','event',30,null,'IntersectMBO/cardano-node'),
+ ('project_atom','{atom}','event',30,null,'cosmos/gaia'),
+ ('project_fil','{fil}','event',30,null,'filecoin-project/lotus'),
+ ('project_avax','{avax}','event',30,null,'ava-labs/avalanchego'),
+ ('project_xrp','{xrp}','event',30,null,'XRPLF/rippled'),
+ ('project_sol','{sol}','event',30,null,'anza-xyz/agave'),
+ ('project_dash','{dash}','event',30,null,'dashpay/dash'),
+ ('project_zec','{zec}','event',30,null,'zcash/zcash'),
+ ('project_stx','{stx}','event',30,null,'stacks-network/stacks-core');
+
+create function public.validate_event_disclosure() returns trigger language plpgsql set search_path='' as $$
+declare cik text; base text;
+begin
+ select c.issuer_cik into strict cik from public.event_radar_source_catalog c where c.id=new.source_id and c.enabled;
+ base:='https://www.sec.gov/Archives/edgar/data/'||cik::bigint||'/'||replace(new.external_id,'-','')||'/';
+ if cik is null or new.subject is distinct from 'sec:'||cik or new.external_id !~ '^\d{10}-\d{2}-\d{6}$'
+   or new.facts->>'cik' is distinct from cik or new.facts->>'accession' is distinct from new.external_id
+   or coalesce(new.facts->>'form','') !~ '^(8-K|10-K|10-Q|6-K|20-F|40-F)(/A)?$'
+   or jsonb_typeof(new.facts->'items') is distinct from 'array' or not starts_with(new.url,base)
+   or substring(new.url from length(base)+1) !~* '^[a-z0-9_-][a-z0-9_.-]*\.html?$'
+   or new.source_at>new.observed_at+interval '5 minutes' then raise exception 'invalid_issuer_evidence'; end if;
+ return new;
+end $$;
+create trigger event_disclosure_evidence before insert or update on public.event_radar_observations
+ for each row when (left(new.source_id,8)='filings_') execute function public.validate_event_disclosure();
+revoke all on function public.validate_event_disclosure() from public,anon,authenticated;
+create index event_observation_subject_recent on public.event_radar_observations(source_id,subject,source_at desc,observed_at desc);
+
+create or replace function public.store_event_radar_fact(p_source text,p_item jsonb,p_seen timestamptz)
+returns text language plpgsql security invoker set search_path='' as $$
+declare
+ ext text:=p_item->>'externalId'; tag_value text:=p_item->>'tag'; link text:=p_item->>'url'; fact jsonb:=p_item->'facts';
+ v_asset_ids text[]; old_assets text[]; eid uuid; prev public.event_radar_release_versions; change text;
+ pub timestamptz:=(p_item->>'published')::timestamptz; upd timestamptz:=(p_item->>'updated')::timestamptz;
+ metadata_enrichment boolean:=false;
+ fact_time timestamptz:=coalesce((p_item->>'sourceEventTime')::timestamptz,upd);
+begin
+ select array_agg(distinct x order by x) into v_asset_ids from jsonb_array_elements_text(p_item->'assets') x;
+ if not exists(select 1 from public.event_radar_source_catalog s where s.id=p_source and s.enabled and family='event' and cardinality(v_asset_ids)>0 and v_asset_ids<@s.assets)
+   or p_seen is null or fact->>'kind' is null or ext is null or length(ext)>240 or tag_value is null or length(tag_value)>180 or link is null or pub is null or upd is null or fact is null
+   or coalesce(fact->>'importance','') not in ('normal','high') or greatest(upd,pub,fact_time)>p_seen+interval '5 minutes'
+   then raise exception 'invalid_event_evidence'; end if;
+ if not (case p_source
+   when 'bitcoin_core' then ext~'^[0-9]+$' and tag_value~'^v[0-9]+(\.[0-9]+){1,3}$' and link='https://github.com/bitcoin/bitcoin/releases/tag/'||tag_value and fact->>'kind'='release'
+   when 'geth_releases' then ext~'^[0-9]+$' and tag_value~'^v[0-9]+(\.[0-9]+){1,3}$' and link='https://github.com/ethereum/go-ethereum/releases/tag/'||tag_value and fact->>'kind'='release'
+   when 'geth_security' then ext~'^GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}$' and link='https://github.com/ethereum/go-ethereum/security/advisories/'||ext and fact->>'kind'='advisory'
+   when 'bitcoin_security' then ext~'^/en/[0-9]{4}/[0-9]{2}/[0-9]{2}/[A-Za-z0-9-]+/$' and link='https://bitcoincore.org'||ext and fact->>'kind'='advisory'
+   when 'coinbase_status' then ext~'^[a-z0-9]{12}$' and link='https://status.coinbase.com/incidents/'||ext and fact->>'kind'='incident'
+   else exists(select 1 from public.event_radar_source_catalog c where c.id=p_source and c.repository is not null
+     and v_asset_ids=c.assets and ext~'^[0-9]+$' and tag_value~'^v?[0-9]+(\.[0-9]+){1,3}$'
+     and link='https://github.com/'||c.repository||'/releases/tag/'||tag_value and fact->>'kind'='release') end) then raise exception 'unverified_event_source'; end if;
+ insert into public.event_radar_releases(source_id,external_id,asset_id,first_seen_at) values(p_source,ext,v_asset_ids[1],p_seen) on conflict do nothing;
+ select id into strict eid from public.event_radar_releases where source_id=p_source and external_id=ext for update;
+ select * into prev from public.event_radar_release_versions where event_id=eid order by version desc limit 1;
+ select array_agg(asset_id order by asset_id) into old_assets from public.event_radar_links where event_id=eid;
+ if p_source='coinbase_status' and upd=prev.source_updated_at and pub=prev.published_at and tag_value=prev.tag and link=prev.source_url
+   and v_asset_ids=old_assets and fact-'timeline'=prev.facts-'timeline' and jsonb_array_length(fact->'timeline')>0
+   and not exists(select 1 from jsonb_array_elements(prev.facts->'timeline') el where el ? 'highAssets')
+   and not exists(select 1 from jsonb_array_elements(fact->'timeline') el where jsonb_typeof(el->'highAssets') is distinct from 'array')
+   and (select jsonb_agg(el-'highAssets' order by pos) from jsonb_array_elements(fact->'timeline') with ordinality points(el,pos))=prev.facts->'timeline' then
+   metadata_enrichment:=true;
+ end if;
+ -- Historical component-map expansion is an attribution change. Keep it out of the notification stream.
+ if p_source='coinbase_status' and upd=prev.source_updated_at and pub=prev.published_at and tag_value=prev.tag
+   and link=prev.source_url and old_assets <@ v_asset_ids and old_assets<>v_asset_ids and not exists (
+     select 1 from jsonb_array_elements(prev.facts->'timeline') old where not exists (
+       select 1 from jsonb_array_elements(fact->'timeline') fresh where
+       (old->>'id',old->>'status',old->>'at',old->>'updated')=(fresh->>'id',fresh->>'status',fresh->>'at',fresh->>'updated')
+       and (fresh->'assets') @> (old->'assets'))) then metadata_enrichment:=true; end if;
+ if prev.version is not null and upd<=prev.source_updated_at and not metadata_enrichment then
+   if upd=prev.source_updated_at and (fact<>prev.facts or pub<>prev.published_at or tag_value<>prev.tag or v_asset_ids is distinct from old_assets) then return 'conflict'; end if;
+   return 'unchanged';
+ end if;
+ change:=case when metadata_enrichment then 'metadata' when prev.version is null then 'first' when tag_value<>prev.tag and fact->>'kind'='release' then 'tag_changed'
+   when fact->>'status'='withdrawn' and fact->>'status' is distinct from prev.facts->>'status' then 'correction'
+   when fact->>'kind'='incident' and (fact->'timeline'->-1->'assets') is distinct from (prev.facts->'timeline'->-1->'assets') then 'update'
+   when fact->>'kind'='incident' and fact->'timeline'->-1->'highAssets' is distinct from prev.facts->'timeline'->-1->'highAssets' then 'update'
+   when (fact->>'status',fact->>'importance',v_asset_ids) is distinct from (prev.facts->>'status',prev.facts->>'importance',old_assets) then 'update' else 'metadata' end;
+ insert into public.event_radar_release_versions(event_id,version,tag,source_url,published_at,source_updated_at,detected_at,change_kind,live_observation,facts,source_event_at)
+ values(eid,coalesce(prev.version,0)+1,tag_value,link,pub,upd,p_seen,change,not metadata_enrichment and coalesce((p_item->>'live')::boolean,false),fact,fact_time);
+ delete from public.event_radar_links where event_id=eid and not(asset_id=any(v_asset_ids));
+ insert into public.event_radar_links select eid,unnest(v_asset_ids) on conflict do nothing;
+ return change;
+end $$;
+
+create or replace function public.claim_event_radar_source(p_source text)
+returns jsonb language plpgsql security invoker set search_path = '' as $$
+declare
+  claimed public.event_radar_source_state;
+begin
+  if not exists(select 1 from public.event_radar_source_catalog where id=p_source and enabled) then raise exception 'unknown source'; end if;
+  if exists(select 1 from public.event_radar_source_state paused
+    where paused.error_code in ('http_403','http_429') and paused.next_attempt_at>now()
+    and ((p_source like 'filings!_%' escape '!' or p_source='sec_nvda')
+      and (paused.id like 'filings!_%' escape '!' or paused.id='sec_nvda')
+    or (p_source like 'project!_%' escape '!' or p_source in ('bitcoin_core','geth_releases','geth_security','geth_citations'))
+      and (paused.id like 'project!_%' escape '!' or paused.id in ('bitcoin_core','geth_releases','geth_security','geth_citations'))))
+    then return null; end if;
+  insert into public.event_radar_source_state as s (id,last_attempt,ok,lease_id,lease_until)
+    values (p_source,now(),false,gen_random_uuid(),now()+interval '2 minutes')
+  on conflict(id) do update set last_attempt=now(),lease_id=gen_random_uuid(),lease_until=now()+interval '2 minutes'
+    where (s.lease_until is null or s.lease_until <= now()) and (s.next_attempt_at is null or s.next_attempt_at <= now())
+  returning * into claimed;
+  if claimed.id is null then return null; end if;
+  return jsonb_build_object('lease',claimed.lease_id,'lastSuccess',claimed.last_success,'page',claimed.cursor_page,'etag',claimed.page_etag,'coveredUntil',claimed.covered_until,'hashes',case when p_source='bitcoin_chain' then (select coalesce(jsonb_agg(sample.hash),'[]'::jsonb) from (
+     select candidates.hash from (select o.facts->>'hash' as hash,max(o.source_at) as latest from public.event_radar_observations o where o.source_id='midgard_actions' group by 1 order by latest desc limit 12) candidates
+     left join lateral(select obs.facts,obs.observed_at from public.event_radar_observations obs where obs.source_id='bitcoin_chain' and obs.external_id=candidates.hash order by obs.observed_at desc limit 1) prev on true
+     where prev.observed_at is null or (prev.facts->>'confirmations')::bigint<6 or (prev.facts->>'status'='not_found' and (prev.facts->>'retryAfter')::timestamptz<=now()) order by prev.observed_at nulls first,candidates.latest desc limit 2) sample) end);
+end
+$$;
+
+create function public.event_discovery_assets(p_sources text[]) returns setof text
+language sql stable security invoker set search_path='' as $$
+ with observations as (
+   select o.subject, c.assets[1] asset,max(o.source_at) at from public.event_radar_observations o
+   join public.event_radar_source_catalog c on o.source_id=c.id and c.enabled and (c.issuer_cik is not null or c.id='sec_nvda')
+   where c.id=any(p_sources) group by o.subject,c.assets[1]
+   union all
+   select l.asset_id,l.asset_id,max(v.published_at) from public.event_radar_links l join public.event_radar_releases e on e.id=l.event_id
+   join public.event_radar_source_catalog c on c.id=e.source_id and c.enabled and c.id=any(p_sources)
+   join public.event_radar_release_versions v on v.event_id=e.id group by l.asset_id
+ ), rankings as (
+   select a.id,row_number() over(partition by a.market_scope order by max(o.at) desc,a.id) rank
+   from observations o join public.event_radar_assets a on a.id=o.asset and a.enabled group by a.id,a.market_scope
+ ) select id from rankings where rank<=3 order by rank,id
+$$;
+revoke all on function public.event_discovery_assets(text[]) from public,anon,authenticated;
+grant execute on function public.event_discovery_assets(text[]) to service_role;
+notify pgrst, 'reload schema';
+
+-- Shared events retain their original UUID when a schedule is executed or revised.
+insert into public.event_radar_assets(id,enabled,market_scope) values ('sui',true,'crypto'),('arb',true,'crypto'),('macro',true,'crypto');
+insert into public.event_radar_source_catalog(id,assets,family,interval_minutes) values
+ ('bls_macro','{macro}','event',360),('filings_etp_ibit','{btc}','event',30),('filings_etp_etha','{eth}','event',30),
+ ('arb_vesting','{arb}','event',360),('xrp_escrows','{xrp}','event',30),('sui_supply','{sui}','event',360),('avax_stake','{avax}','event',60),
+ ('atom_gov','{atom}','event',15),('fed_monetary','{macro}','event',15),('tokenomist_cliffs','{sui,avax,sol,fil}','event',360);
+
+alter function public.store_event_radar_fact(text,jsonb,timestamptz) rename to store_event_radar_official_fact;
+create function public.store_event_radar_fact(p_source text,p_item jsonb,p_seen timestamptz)
+returns text language plpgsql security invoker set search_path='' as $$
+declare
+ f jsonb:=p_item->'facts'; k text:=f->>'factor'; stage text:=f->>'status'; ext text:=p_item->>'externalId';
+ link text:=p_item->>'url'; asset text:=p_item->'assets'->>0; eid uuid; prev public.event_radar_release_versions;
+ published timestamptz:=(p_item->>'published')::timestamptz; updated timestamptz:=(p_item->>'updated')::timestamptz;
+ effective timestamptz; change text;
+begin
+ if p_source not in ('bls_macro','filings_etp_ibit','filings_etp_etha','arb_vesting','xrp_escrows','sui_supply','avax_stake','atom_gov','fed_monetary','tokenomist_cliffs') then
+   return public.store_event_radar_official_fact(p_source,p_item,p_seen);
+ end if;
+ if f->>'kind' is distinct from 'factor' or jsonb_array_length(p_item->'assets') is distinct from 1
+   or not exists(select 1 from public.event_radar_source_catalog where id=p_source and enabled and asset=any(assets))
+   or not exists(select 1 from public.event_radar_assets where id=asset and enabled)
+   or p_seen is null or published is null or updated is null or greatest(published,updated)>p_seen+interval '5 minutes'
+   or length(f::text)>5000 or length(coalesce(p_item->>'tag','')) not between 1 and 180
+   or coalesce(f->>'importance','') not in ('normal','high') then raise exception 'invalid_factor'; end if;
+ if (case (case when p_source in ('filings_etp_ibit','filings_etp_etha') then 'etp' else p_source end)
+  when 'etp' then k='etp' and stage='filed' and ext~'^\d{10}-\d{2}-\d{6}$'
+    and f->>'accession'=ext and f->>'fund'=case p_source when 'filings_etp_ibit' then 'IBIT' else 'ETHA' end
+    and f->>'form'~'^(8-K|10-Q|10-K|6-K|20-F|40-F)(/A)?$'
+    and link~('^https://www\.sec\.gov/Archives/edgar/data/'||case p_source when 'filings_etp_ibit' then '1980994' else '2000638' end||'/'||replace(ext,'-','')||'/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.html?$')
+  when 'bls_macro' then k='statistics' and stage='observed' and ext~'^20[0-9]{2}-(0[1-9]|1[0-2])$' and f->>'period'=ext
+    and link='https://www.bls.gov/data/' and jsonb_typeof(f->'metrics')='object' and f->'metrics'<>'{}'::jsonb and not exists (
+     select 1 from jsonb_each_text(f->'metrics') m where m.key not in ('CUSR0000SA0','CUSR0000SA0L1E','WPSFD4','WPSFD49116','LNS14000000','CES0000000001','CES0500000003') or m.value is null or m.value !~ '^[0-9]+(\.[0-9]+)?$')
+  when 'arb_vesting' then k='vesting' and stage='observed' and ext='0x15533b77981cda0f85c4f9a485237df4285d6844'
+    and link='https://arbiscan.io/address/'||ext||'#readContract' and f->>'blockHash'~'^0x[a-fA-F0-9]{64}$'
+    and f->>'height'~'^[0-9]+$' and f->>'amount'~'^[0-9]+(\.[0-9]{1,18})?$' and f->>'vested'~'^[0-9]+(\.[0-9]{1,18})?$'
+    and f->>'released'~'^[0-9]+(\.[0-9]{1,18})?$' and (f->>'vested')::numeric-(f->>'released')::numeric=(f->>'amount')::numeric and f ? 'effectiveAt'
+  when 'xrp_escrows' then k='escrow' and stage in ('scheduled','executed','cancelled') and ext~'^[A-F0-9]{64}$'
+    and f->>'objectId'=ext and f->>'tx'~'^[A-F0-9]{64}$' and link='https://livenet.xrpl.org/transactions/'||(f->>'tx')
+    and f->>'owner'~'^r[1-9A-HJ-NP-Za-km-z]{24,34}$' and f->>'destination'~'^r[1-9A-HJ-NP-Za-km-z]{24,34}$'
+    and f->>'amount'~'^[0-9]{1,16}(\.[0-9]{1,6})?$' and f->>'height'~'^[0-9]+$' and f ? 'effectiveAt'
+  when 'sui_supply' then k='circulation' and stage='plan' and ext~'^20[0-9]{2}-(0[1-9]|1[0-2])$' and f->>'period'=ext
+    and f->>'amount'~'^[0-9]{1,11}(\.[0-9]+)?$' and link='https://www.sui.io/token-schedule'
+  when 'avax_stake' then k='stake' and stage='scheduled' and ext~'^[1-9A-HJ-NP-Za-km-z]{45,55}$'
+    and link='https://subnets.avax.network/p-chain/tx/'||ext and f->>'amount'~'^[0-9]+(\.[0-9]{1,9})?$' and f ? 'effectiveAt'
+  when 'atom_gov' then k='governance' and stage in ('passed','rejected','failed','deposit_period','voting_period')
+    and ext~'^[0-9]+$' and link='https://rest.cosmos.directory/cosmoshub/cosmos/gov/v1/proposals/'||ext
+  when 'fed_monetary' then k='monetary' and stage='published' and ext~'^monetary[0-9]{8}[a-z]$'
+    and link='https://www.federalreserve.gov/newsevents/pressreleases/'||ext||'.htm'
+  when 'tokenomist_cliffs' then k='cliff' and stage in ('plan','unavailable') and asset=case ext when 'avalanche' then 'avax' when 'solana' then 'sol' when 'filecoin' then 'fil' when 'sui' then 'sui' end
+    and link='https://tokenomist.ai/'||ext and (stage='unavailable' or f->>'period'~'^20[0-9]{2}-(0[1-9]|1[0-2])$' and f->>'amount'~'^[0-9]+(\.[0-9]+)?$')
+ end) is not true then raise exception 'unverified_factor'; end if;
+ effective:=(f->>'effectiveAt')::timestamptz;
+ insert into public.event_radar_releases(source_id,external_id,asset_id,first_seen_at) values(p_source,ext,asset,p_seen) on conflict do nothing;
+ select id into strict eid from public.event_radar_releases where source_id=p_source and external_id=ext for update;
+ select * into prev from public.event_radar_release_versions where event_id=eid order by version desc limit 1;
+ if prev.version is null and stage='unavailable' then
+   delete from public.event_radar_releases where id=eid;
+   return 'unchanged';
+ end if;
+ if prev.version is not null then
+   if (f-'height')=(prev.facts-'height') and link=prev.source_url then return 'unchanged'; end if;
+   if updated<prev.source_updated_at or (k='escrow' and prev.facts->>'status' in ('executed','cancelled') and stage='scheduled') then return 'unchanged'; end if;
+   if updated=prev.source_updated_at then return 'conflict'; end if;
+   published:=prev.published_at;
+ end if;
+ change:=case when prev.version is null then 'first' when k in ('cliff','circulation','statistics') or stage='cancelled' then 'correction' else 'update' end;
+ insert into public.event_radar_release_versions(event_id,version,tag,source_url,published_at,source_updated_at,detected_at,change_kind,live_observation,facts,source_event_at)
+ values(eid,coalesce(prev.version,0)+1,p_item->>'tag',link,published,updated,p_seen,change,
+   coalesce((p_item->>'live')::boolean,false) and (k='governance' or k='escrow' and stage in ('executed','cancelled')),
+   f,case when k='governance' and stage in ('passed','rejected','failed') then least(effective,updated) else updated end);
+ insert into public.event_radar_links values(eid,asset) on conflict do nothing;
+ return change;
+end $$;
+revoke all on function public.store_event_radar_fact(text,jsonb,timestamptz) from public,anon,authenticated;
+grant execute on function public.store_event_radar_fact(text,jsonb,timestamptz) to service_role;
+
+alter table public.event_radar_alert_settings add column factor_alerts boolean not null default false;
+create function public.set_event_radar_preferences_v3(p_owner uuid,p_asset text,p_releases boolean,p_corrections boolean,p_minimum text,p_quiet_from integer,p_quiet_to integer,p_revision integer,p_security boolean,p_incidents boolean,p_factors boolean)
+returns text language plpgsql security definer set search_path='' as $$
+declare result text;
+begin
+ if p_factors and (p_asset not in ('atom','xrp') or not public.exchange_user_has_coin_pro(p_owner)) then return 'forbidden'; end if;
+ result:=public.set_event_radar_preferences_v2(p_owner,p_asset,p_releases,p_corrections,p_minimum,p_quiet_from,p_quiet_to,p_revision,p_security,p_incidents);
+ if result='ok' then update public.event_radar_alert_settings set factor_alerts=p_factors where user_id=p_owner and asset_id=p_asset; end if;
+ return result;
+end $$;
+revoke all on function public.set_event_radar_preferences_v3(uuid,text,boolean,boolean,text,integer,integer,integer,boolean,boolean,boolean) from public,anon,authenticated;
+grant execute on function public.set_event_radar_preferences_v3(uuid,text,boolean,boolean,text,integer,integer,integer,boolean,boolean,boolean) to service_role;
+create or replace view public.event_radar_eligible with (security_invoker=true) as
+ select s.user_id,s.asset_id,s.changed_at,e.source_id,r.event_id,r.version,r.tag,jsonb_set(r.facts,'{importance}',to_jsonb((case when r.facts->>'kind'='incident' and r.facts->'timeline'->-1 ? 'highAssets' and not ((r.facts->'timeline'->-1->'highAssets') ? s.asset_id) then 'normal' else r.facts->>'importance' end)::text)) as facts,r.change_kind,r.published_at,r.live_observation,
+ case when r.change_kind='first' then r.published_at else coalesce(r.source_event_at,r.source_updated_at) end as effective_at
+ from public.event_radar_alert_settings s join public.event_radar_assets a on a.id=s.asset_id and a.enabled
+ join public.event_radar_links l on l.asset_id=s.asset_id join public.event_radar_releases e on e.id=l.event_id
+ join public.event_radar_source_catalog c on c.id=e.source_id and c.enabled
+ join public.event_radar_release_versions r on r.event_id=e.id
+ where (s.minimum='normal' or (case when r.facts->>'kind'='incident' and r.facts->'timeline'->-1 ? 'highAssets' and not ((r.facts->'timeline'->-1->'highAssets') ? s.asset_id) then 'normal' else r.facts->>'importance' end)='high' or r.change_kind in ('update','correction','tag_changed') and exists(select 1 from public.event_radar_inbox prev where prev.user_id=s.user_id and prev.event_id=r.event_id and prev.asset_id=s.asset_id and prev.version<r.version and not prev.replay))
+ and case r.facts->>'kind' when 'release' then (s.releases and r.change_kind='first' or s.corrections and r.change_kind='tag_changed')
+ when 'factor' then s.factor_alerts and ((r.facts->>'factor'='escrow' and r.facts->>'status' in ('executed','cancelled')) or r.facts->>'factor'='governance') and r.change_kind in ('first','update','correction')
+ when 'advisory' then s.security_advisories and (r.change_kind in ('first','update') or s.corrections and r.change_kind='correction')
+ when 'incident' then s.exchange_incidents and (r.facts->'timeline'->-1->'assets') ? s.asset_id and (r.change_kind in ('first','update') or s.corrections and r.change_kind='correction') else false end
+ and (s.quiet_from is null or (s.quiet_from<s.quiet_to and extract(hour from now() at time zone 'Asia/Seoul') not between s.quiet_from and s.quiet_to-1)
+ or (s.quiet_from>s.quiet_to and extract(hour from now() at time zone 'Asia/Seoul') between s.quiet_to and s.quiet_from-1))
+ and not exists(select 1 from public.event_radar_release_versions n where n.event_id=r.event_id and n.version>r.version and n.change_kind<>'metadata')
+ and not exists(select 1 from public.account_deletion_requests d where d.user_id=s.user_id and d.status in ('pending','processing','failed'))
+ and public.exchange_user_has_coin_pro(s.user_id);
+
+create table public.event_factor_snapshots (
+ source_id text primary key references public.event_radar_source_catalog(id), external_ids text[] not null, observed_at timestamptz not null
+);
+alter table public.event_factor_snapshots enable row level security;
+revoke all on public.event_factor_snapshots from public,anon,authenticated;
+grant select,insert,update on public.event_factor_snapshots to service_role;
+
+alter function public.finish_event_radar_source(text,uuid,jsonb) rename to finish_event_radar_evidence;
+create function public.finish_event_radar_source(p_source text,p_lease uuid,p_result jsonb)
+returns boolean language plpgsql security invoker set search_path='' as $$
+declare saved boolean;
+begin
+ saved:=public.finish_event_radar_evidence(p_source,p_lease,p_result);
+ if saved and not (p_result ? 'error') and (p_result->>'snapshotComplete')::boolean and
+    p_source in ('xrp_escrows','sui_supply','avax_stake','tokenomist_cliffs') then
+    insert into public.event_factor_snapshots values(p_source,array(select distinct item->>'externalId' from jsonb_array_elements(p_result->'items') item
+      where item->'facts'->>'status' in ('scheduled','plan')),(p_result->>'observed')::timestamptz)
+    on conflict(source_id) do update set external_ids=excluded.external_ids,observed_at=excluded.observed_at;
+ end if;
+ return saved;
+end $$;
+revoke all on function public.finish_event_radar_source(text,uuid,jsonb) from public,anon,authenticated;
+grant execute on function public.finish_event_radar_source(text,uuid,jsonb) to service_role;
+
+-- Return bounded, source-specific summaries. Detailed evidence uses the existing event UUID and permission checks.
+create function public.event_factor_cards(p_sources text[],p_asset text,p_upcoming boolean,p_limit int)
+returns table(id uuid,source text,asset text,tag text,facts jsonb,original text,observed timestamptz,updated timestamptz,published timestamptz)
+language sql stable security invoker set search_path='' as $$
+ with latest as (
+   select e.id,e.source_id,e.asset_id,e.external_id,v.*,e.first_seen_at
+   from public.event_radar_releases e join public.event_radar_source_catalog c on c.id=e.source_id and c.enabled and c.id=any(p_sources)
+   join public.event_radar_assets a on a.id=e.asset_id and a.enabled
+   join lateral (select s.* from public.event_radar_release_versions s where s.event_id=e.id order by version desc limit 1) v on true
+   where (p_asset is null or e.asset_id=p_asset) and v.facts->>'kind'='factor'
+ ), dated as (
+   select l.*, case when facts ? 'period' then ((facts->>'period')||'-01')::date::timestamp at time zone 'UTC' else (facts->>'effectiveAt')::timestamptz end target from latest l
+ ), ranked as (
+   select d.*,row_number() over(partition by source_id order by case when not p_upcoming and source_id='xrp_escrows' and facts->>'status'='scheduled' then 1 else 0 end,case when p_upcoming then target end asc,
+      case when not p_upcoming then case when version=1 and not coalesce((facts->>'observationOnly')::boolean,false) then published_at else source_updated_at end end desc,case when source_id='bls_macro' then facts->>'period' end desc,id) rank from dated d
+   where not p_upcoming or ((source_id in ('arb_vesting','atom_gov') or exists(select 1 from public.event_factor_snapshots snap where snap.source_id=d.source_id and d.external_id=any(snap.external_ids))) and facts->>'status' in ('plan','scheduled','voting_period','observed') and
+    case when facts ? 'period' then facts->>'period'>=to_char(now() at time zone 'UTC','YYYY-MM') else target>=now() end)
+ ) select id,source_id,asset_id,tag,facts,source_url,first_seen_at,source_updated_at,published_at from ranked
+ where rank<=greatest(1,least(p_limit,50))
+ order by case when p_upcoming then target end,
+   case when not p_upcoming and source_id='xrp_escrows' and facts->>'status'='scheduled' then 1 else 0 end,
+   case when not p_upcoming then case when version=1 and not coalesce((facts->>'observationOnly')::boolean,false) then published_at else source_updated_at end end desc,
+   case when source_id='bls_macro' then facts->>'period' end desc,id
+$$;
+revoke all on function public.event_factor_cards(text[],text,boolean,int) from public,anon,authenticated;
+grant execute on function public.event_factor_cards(text[],text,boolean,int) to service_role;
+notify pgrst,'reload schema';
+
+insert into public.event_radar_assets(id,enabled,market_scope)
+select id,true,'crypto' from unnest(array['btw','tia','init','cvc','rei','xpla','ai','baby','stable','gram','0g']) id;
+insert into public.event_radar_source_catalog(id,assets,family,interval_minutes) values
+ ('bithumb_notices','{btc,eth,xrp,bch,ada,xlm,dot,atom,doge,sol,avax,stx,arb,sui,fil,btw,tia,init,cvc,rei,xpla,ai,baby,stable,gram,0g}','event',5);
+
+-- Uncertain subjects stay in a private queue. A matching notice may be resolved on a later poll.
+create table public.event_bithumb_review (
+ external_id text primary key, title text not null, published_at timestamptz not null,
+ source_updated_at timestamptz not null, first_seen_at timestamptz not null
+);
+alter table public.event_bithumb_review enable row level security;
+revoke all on public.event_bithumb_review from public,anon,authenticated;
+grant select,insert,update,delete on public.event_bithumb_review to service_role;
+
+alter function public.store_event_radar_fact(text,jsonb,timestamptz) rename to store_event_radar_prior_fact;
+create function public.store_event_radar_fact(p_source text,p_item jsonb,p_seen timestamptz)
+returns text language plpgsql security invoker set search_path='' as $$
+declare
+ f jsonb:=p_item->'facts'; ext text:=p_item->>'externalId'; link text:=p_item->>'url'; stage text:=f->>'status';
+ posted timestamptz:=(p_item->>'published')::timestamptz; updated timestamptz:=(p_item->>'updated')::timestamptz;
+ ids text[]; eid uuid; prev public.event_radar_release_versions; queued public.event_bithumb_review; change text;
+begin
+ if p_source<>'bithumb_notices' then return public.store_event_radar_prior_fact(p_source,p_item,p_seen); end if;
+ if (ext~'^[1-9][0-9]{0,11}$' and link='https://feed.bithumb.com/notice/'||ext and f->>'kind'='factor' and f->>'factor'='exchange_notice'
+  and length(f->>'title') between 1 and 300 and length(f::text)<3000 and f->>'importance' in ('normal','high')
+  and jsonb_typeof(p_item->'assets')='array' and p_seen is not null and posted<=updated and updated<=p_seen+interval '5 minutes'
+  and (f->>'noticeModifiedAt')::timestamptz<=updated and stage in ('review','unrelated','notice_revision','krw_listing','delisting_notice','warning','warning_extended','warning_lifted',
+   'wallet_resumption_notice','deposit_resumption_notice','withdrawal_resumption_notice','wallet_pause_notice','deposit_pause_notice','withdrawal_pause_notice')) is not true
+ then raise exception 'invalid_bithumb_notice'; end if;
+ perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(ext,3331));
+ select * into queued from public.event_bithumb_review where external_id=ext;
+ select id into eid from public.event_radar_releases where source_id=p_source and external_id=ext for update;
+ select * into prev from public.event_radar_release_versions where event_id=eid order by version desc limit 1;
+ if updated<greatest(queued.source_updated_at,prev.source_updated_at) then return 'unchanged'; end if;
+ if stage in ('review','unrelated') then
+   if stage='review' or eid is not null then
+     insert into public.event_bithumb_review values(ext,f->>'title',posted,updated,p_seen)
+     on conflict(external_id) do update set title=excluded.title,source_updated_at=excluded.source_updated_at;
+   elsif queued.external_id is not null then delete from public.event_bithumb_review where external_id=ext; end if;
+   if eid is null then return 'unchanged'; end if;
+   ids:=array(select asset_id from public.event_radar_links where event_id=eid order by asset_id);
+   f:=f||jsonb_build_object('status','review','importance','normal','noticeAssets',ids);
+ else
+   ids:=array(select distinct a from jsonb_array_elements_text(p_item->'assets') a order by a);
+   if cardinality(ids) not between 1 and 12 or f->'noticeAssets' is distinct from to_jsonb(ids)
+    or not exists(select 1 from public.event_radar_source_catalog c where c.id=p_source and c.enabled and ids<@c.assets)
+    or exists(select 1 from unnest(ids) a where not exists(select 1 from public.event_radar_assets s where s.id=a and s.enabled))
+    then raise exception 'unverified_bithumb_asset'; end if;
+ end if;
+ if prev.version is not null and f=prev.facts then return 'unchanged'; end if;
+ if prev.version is not null and updated=prev.source_updated_at and f->>'status'<>'review' and prev.facts->>'status'<>'review' then return 'conflict'; end if;
+ if stage not in ('review','unrelated') then delete from public.event_bithumb_review where external_id=ext; end if;
+ if eid is null then
+   insert into public.event_radar_releases(source_id,external_id,asset_id,first_seen_at)
+    values(p_source,ext,ids[1],coalesce(queued.first_seen_at,p_seen)) returning id into eid;
+ else
+   update public.event_radar_releases set asset_id=ids[1] where id=eid;
+ end if;
+ change:=case when prev.version is null then 'first' when f->'noticeAssets' is distinct from prev.facts->'noticeAssets'
+   or stage='notice_revision' and f->>'title'<>prev.facts->>'title' then 'correction'
+   when f->>'status'<>prev.facts->>'status' then 'update' else 'metadata' end;
+ insert into public.event_radar_release_versions(event_id,version,tag,source_url,published_at,source_updated_at,detected_at,change_kind,live_observation,facts,source_event_at)
+ values(eid,coalesce(prev.version,0)+1,'빗썸 공지 '||ext,link,coalesce(prev.published_at,queued.published_at,posted),updated,p_seen,change,
+  coalesce((p_item->>'live')::boolean,false) and stage not in ('review','unrelated') and queued.external_id is null, f,updated);
+ delete from public.event_radar_links where event_id=eid and not(asset_id=any(ids));
+ insert into public.event_radar_links select eid,unnest(ids) on conflict do nothing;
+ return change;
+end $$;
+revoke all on function public.store_event_radar_fact(text,jsonb,timestamptz) from public,anon,authenticated;
+grant execute on function public.store_event_radar_fact(text,jsonb,timestamptz) to service_role;
+
+alter table public.event_radar_alert_settings add column bithumb_alerts boolean not null default false;
+create function public.set_event_radar_preferences_v4(p_owner uuid,p_asset text,p_releases boolean,p_corrections boolean,p_minimum text,p_quiet_from integer,p_quiet_to integer,p_revision integer,p_security boolean,p_incidents boolean,p_factors boolean,p_bithumb boolean)
+returns text language plpgsql security definer set search_path='' as $$
+declare result text;
+begin
+ if p_bithumb and (not public.exchange_user_has_coin_pro(p_owner) or not exists(
+   select 1 from public.event_radar_source_catalog where id='bithumb_notices' and enabled and p_asset=any(assets))) then return 'forbidden'; end if;
+ result:=public.set_event_radar_preferences_v3(p_owner,p_asset,p_releases,p_corrections,p_minimum,p_quiet_from,p_quiet_to,p_revision,p_security,p_incidents,p_factors);
+ if result='ok' then update public.event_radar_alert_settings set bithumb_alerts=p_bithumb where user_id=p_owner and asset_id=p_asset; end if;
+ return result;
+end $$;
+revoke all on function public.set_event_radar_preferences_v4(uuid,text,boolean,boolean,text,integer,integer,integer,boolean,boolean,boolean,boolean) from public,anon,authenticated;
+grant execute on function public.set_event_radar_preferences_v4(uuid,text,boolean,boolean,text,integer,integer,integer,boolean,boolean,boolean,boolean) to service_role;
+
+create or replace view public.event_radar_eligible with (security_invoker=true) as
+ select s.user_id,s.asset_id,s.changed_at,e.source_id,r.event_id,r.version,r.tag,jsonb_set(r.facts,'{importance}',to_jsonb((case when r.facts->>'kind'='incident' and r.facts->'timeline'->-1 ? 'highAssets' and not ((r.facts->'timeline'->-1->'highAssets') ? s.asset_id) then 'normal' else r.facts->>'importance' end)::text)) as facts,r.change_kind,r.published_at,r.live_observation,
+ case when r.change_kind='first' then r.published_at else coalesce(r.source_event_at,r.source_updated_at) end as effective_at
+ from public.event_radar_alert_settings s join public.event_radar_assets a on a.id=s.asset_id and a.enabled
+ join public.event_radar_links l on l.asset_id=s.asset_id join public.event_radar_releases e on e.id=l.event_id
+ join public.event_radar_source_catalog c on c.id=e.source_id and c.enabled
+ join public.event_radar_release_versions r on r.event_id=e.id
+ where (s.minimum='normal' or (case when r.facts->>'kind'='incident' and r.facts->'timeline'->-1 ? 'highAssets' and not ((r.facts->'timeline'->-1->'highAssets') ? s.asset_id) then 'normal' else r.facts->>'importance' end)='high' or r.change_kind in ('update','correction','tag_changed') and exists(select 1 from public.event_radar_inbox prev where prev.user_id=s.user_id and prev.event_id=r.event_id and prev.asset_id=s.asset_id and prev.version<r.version and not prev.replay))
+ and case r.facts->>'kind' when 'release' then (s.releases and r.change_kind='first' or s.corrections and r.change_kind='tag_changed')
+ when 'factor' then (r.facts->>'factor'='exchange_notice' and s.bithumb_alerts and r.facts->>'status'<>'review' and r.change_kind in ('first','update','correction')) or s.factor_alerts and ((r.facts->>'factor'='escrow' and r.facts->>'status' in ('executed','cancelled')) or r.facts->>'factor'='governance') and r.change_kind in ('first','update','correction')
+ when 'advisory' then s.security_advisories and (r.change_kind in ('first','update') or s.corrections and r.change_kind='correction')
+ when 'incident' then s.exchange_incidents and (r.facts->'timeline'->-1->'assets') ? s.asset_id and (r.change_kind in ('first','update') or s.corrections and r.change_kind='correction') else false end
+ and (s.quiet_from is null or (s.quiet_from<s.quiet_to and extract(hour from now() at time zone 'Asia/Seoul') not between s.quiet_from and s.quiet_to-1)
+ or (s.quiet_from>s.quiet_to and extract(hour from now() at time zone 'Asia/Seoul') between s.quiet_to and s.quiet_from-1))
+ and not exists(select 1 from public.event_radar_release_versions n where n.event_id=r.event_id and n.version>r.version and n.change_kind<>'metadata')
+ and not exists(select 1 from public.account_deletion_requests d where d.user_id=s.user_id and d.status in ('pending','processing','failed'))
+ and public.exchange_user_has_coin_pro(s.user_id);
+
+create or replace function public.event_factor_cards(p_sources text[],p_asset text,p_upcoming boolean,p_limit int)
+returns table(id uuid,source text,asset text,tag text,facts jsonb,original text,observed timestamptz,updated timestamptz,published timestamptz)
+language sql stable security invoker set search_path='' as $$
+ with latest as (
+   select e.id,e.source_id,coalesce(p_asset,e.asset_id) as asset_id,e.external_id,v.*,e.first_seen_at
+   from public.event_radar_releases e join public.event_radar_source_catalog c on c.id=e.source_id and c.enabled and c.id=any(p_sources)
+   join public.event_radar_assets a on a.id=e.asset_id and a.enabled
+   join lateral (select s.* from public.event_radar_release_versions s where s.event_id=e.id order by version desc limit 1) v on true
+   where (p_asset is null or exists(select 1 from public.event_radar_links l where l.event_id=e.id and l.asset_id=p_asset)) and v.facts->>'kind'='factor'
+ ), dated as (
+   select l.*, case when facts ? 'period' then ((facts->>'period')||'-01')::date::timestamp at time zone 'UTC' else (facts->>'effectiveAt')::timestamptz end target from latest l
+ ), ranked as (
+   select d.*,row_number() over(partition by source_id order by case when not p_upcoming and source_id='xrp_escrows' and facts->>'status'='scheduled' then 1 else 0 end,case when p_upcoming then target end asc,
+      case when not p_upcoming then case when version=1 and not coalesce((facts->>'observationOnly')::boolean,false) then published_at else source_updated_at end end desc,case when source_id='bls_macro' then facts->>'period' end desc,id) rank from dated d
+   where not p_upcoming or ((source_id in ('arb_vesting','atom_gov') or exists(select 1 from public.event_factor_snapshots snap where snap.source_id=d.source_id and d.external_id=any(snap.external_ids))) and facts->>'status' in ('plan','scheduled','voting_period','observed') and
+    case when facts ? 'period' then facts->>'period'>=to_char(now() at time zone 'UTC','YYYY-MM') else target>=now() end)
+ ) select id,source_id,asset_id,tag,facts,source_url,first_seen_at,source_updated_at,published_at from ranked
+ where rank<=greatest(1,least(p_limit,50))
+ order by case when p_upcoming then target end,
+   case when not p_upcoming and source_id='xrp_escrows' and facts->>'status'='scheduled' then 1 else 0 end,
+   case when not p_upcoming then case when version=1 and not coalesce((facts->>'observationOnly')::boolean,false) then published_at else source_updated_at end end desc,
+   case when source_id='bls_macro' then facts->>'period' end desc,id
+$$;
+revoke all on function public.event_factor_cards(text[],text,boolean,int) from public,anon,authenticated;
+grant execute on function public.event_factor_cards(text[],text,boolean,int) to service_role;
+notify pgrst,'reload schema';
+
+-- One venue-specific window per notice and linked spot pair. Only closed, returned candles are stored.
+create table public.event_bithumb_frames (
+ event_id uuid not null references public.event_radar_releases on delete cascade,
+ asset_id text not null references public.event_radar_assets,
+ bars jsonb not null default '{}', checked_at timestamptz, complete boolean not null default false,
+ next_attempt timestamptz, lease uuid, lease_until timestamptz, error_code text,
+ primary key(event_id,asset_id)
+);
+alter table public.event_bithumb_frames enable row level security;
+revoke all on public.event_bithumb_frames from public,anon,authenticated;
+grant select,insert,update on public.event_bithumb_frames to service_role;
+
+create function public.claim_bithumb_frame()
+returns jsonb language plpgsql security invoker set search_path='' as $$
+declare job record; key uuid:=gen_random_uuid();
+begin
+ if not pg_catalog.pg_try_advisory_xact_lock(82615013) then return null; end if;
+ select e.id,l.asset_id,v.published_at into job from public.event_radar_releases e
+ join public.event_radar_source_catalog c on c.id=e.source_id and c.enabled
+ join public.event_radar_links l on l.event_id=e.id
+ join lateral(select r.published_at,r.facts from public.event_radar_release_versions r where r.event_id=e.id order by r.version desc limit 1) v on true
+ left join public.event_bithumb_frames b on b.event_id=e.id and b.asset_id=l.asset_id
+ where e.source_id='bithumb_notices' and v.facts->>'status'<>'review' and not coalesce(b.complete,false)
+ and (b.next_attempt is null or b.next_attempt<=now()) and (b.lease_until is null or b.lease_until<=now())
+ order by b.next_attempt nulls first,v.published_at desc,e.id,l.asset_id limit 1;
+ if not found then return null; end if;
+ insert into public.event_bithumb_frames(event_id,asset_id,lease,lease_until) values(job.id,job.asset_id,key,now()+interval '2 minutes')
+ on conflict(event_id,asset_id) do update set lease=key,lease_until=excluded.lease_until;
+ return jsonb_build_object('id',job.id,'asset',job.asset_id,'published',job.published_at,'lease',key);
+end $$;
+
+create function public.finish_bithumb_frame(p_event uuid,p_asset text,p_lease uuid,p_result jsonb)
+returns boolean language plpgsql security invoker set search_path='' as $$
+declare anchor timestamptz; bucket timestamptz; target_end timestamptz; item jsonb; bar_start timestamptz; observed timestamptz:=clock_timestamp(); additions jsonb:='{}';
+begin
+ perform 1 from public.event_bithumb_frames where event_id=p_event and asset_id=p_asset and lease=p_lease and lease_until>now() for update;
+ if not found then return false; end if;
+ if p_result ? 'error' then
+   update public.event_bithumb_frames set error_code=left(p_result->>'error',60),next_attempt=greatest(now()+interval '5 minutes',(p_result->>'retryAt')::timestamptz),
+     lease=null,lease_until=null where event_id=p_event and asset_id=p_asset;
+   return true;
+ end if;
+ select v.published_at into strict anchor from public.event_radar_release_versions v where v.event_id=p_event and v.version=1;
+ bucket:=date_bin(interval '5 minutes',anchor,timestamptz '2000-01-01 00:00Z');
+ target_end:=(p_result->>'end')::timestamptz;
+ if (jsonb_typeof(p_result->'bars')='array' and jsonb_array_length(p_result->'bars')<=25 and target_end between bucket-interval '1 hour' and least(observed,bucket+interval '65 minutes')
+  and date_bin(interval '5 minutes',target_end,bucket)=target_end) is not true then raise exception 'invalid_bithumb_frame'; end if;
+ for item in select value from jsonb_array_elements(p_result->'bars') loop
+  bar_start:=(item->>'start')::timestamptz;
+  if (bar_start>=bucket-interval '1 hour' and bar_start+interval '5 minutes'<=target_end and date_bin(interval '5 minutes',bar_start,bucket)=bar_start
+    and jsonb_typeof(item->'close')='number' and (item->>'close')::numeric>0 and jsonb_typeof(item->'volume')='number' and (item->>'volume')::numeric>=0) is not true
+    then raise exception 'invalid_bithumb_candle'; end if;
+  additions:=additions||jsonb_build_object(item->>'start',jsonb_build_object('close',item->'close','volume',item->'volume','observed',observed));
+ end loop;
+ update public.event_bithumb_frames set bars=additions||bars,checked_at=observed,complete=target_end>=bucket+interval '65 minutes',
+  next_attempt=observed+interval '5 minutes',lease=null,lease_until=null,error_code=null where event_id=p_event and asset_id=p_asset;
+ return true;
+end $$;
+revoke all on function public.claim_bithumb_frame(),public.finish_bithumb_frame(uuid,text,uuid,jsonb) from public,anon,authenticated;
+grant execute on function public.claim_bithumb_frame(),public.finish_bithumb_frame(uuid,text,uuid,jsonb) to service_role;
+notify pgrst,'reload schema';
+
+-- Attach the exact notice revision the recipient qualified for, including during retries.
+alter function public.claim_event_radar_notice(uuid,uuid,uuid) rename to claim_event_radar_notice_core;
+create function public.claim_event_radar_notice(p_owner uuid,p_token uuid,p_replay_event uuid default null)
+returns jsonb language plpgsql security definer set search_path='' as $$
+declare notice jsonb; headline text;
+begin
+ notice:=public.claim_event_radar_notice_core(p_owner,p_token,p_replay_event);
+ if notice->>'source'='bithumb_notices' then
+   select left(v.facts->>'title',120) into strict headline from public.event_radar_notices n
+   join public.event_radar_release_versions v on (v.event_id,v.version)=(n.event_id,n.version)
+   where n.id=(notice->>'id')::uuid and n.user_id=p_owner;
+   notice:=jsonb_set(notice,'{tag}',to_jsonb(headline));
+ end if;
+ return notice;
+end $$;
+revoke all on function public.claim_event_radar_notice(uuid,uuid,uuid) from public,anon,authenticated;
+grant execute on function public.claim_event_radar_notice(uuid,uuid,uuid) to service_role;
+notify pgrst,'reload schema';
+
+insert into public.event_radar_assets(id,enabled,market_scope)
+select unnest('{kgen,flr,haedal,rpl,acu,dbr,on,strk,eigen,us,req,mantra,sanc,hype,hbd,predict,epic,quick,usdp,gas,hbar,hive,ksm,zama}'::text[]),true,'crypto';
+insert into public.event_radar_source_catalog(id,assets,family,interval_minutes) values
+ ('upbit_notices','{kgen,flr,haedal,rpl,acu,dbr,on,strk,eigen,us,req,mantra,sanc,hype,hbd,btc,eth,sol,xrp,bch,avax,dot,stx,ada,doge,atom,xlm,fil,arb,sui}','event',5),('binance_notices','{predict,epic,quick,usdp,gas,hbar,hive,ksm,zama,btc,eth,sol,xrp,bch,avax,dot,stx,ada,doge,atom,xlm,fil,arb,sui}','event',5);
+
+alter table public.event_bithumb_review add column source_id text not null default 'bithumb_notices' references public.event_radar_source_catalog;
+alter table public.event_bithumb_review drop constraint event_bithumb_review_pkey, add primary key(source_id,external_id);
+create or replace function public.store_event_radar_fact(p_source text,p_item jsonb,p_seen timestamptz)
+returns text language plpgsql security invoker set search_path='' as $$
+declare
+ f jsonb:=p_item->'facts'; ext text:=p_item->>'externalId'; link text:=p_item->>'url'; stage text:=f->>'status';
+ posted timestamptz:=(p_item->>'published')::timestamptz; updated timestamptz:=(p_item->>'updated')::timestamptz;
+ ids text[]; eid uuid; prev public.event_radar_release_versions; queued public.event_bithumb_review; change text;
+begin
+ if p_source not in ('bithumb_notices','upbit_notices','binance_notices') then return public.store_event_radar_prior_fact(p_source,p_item,p_seen); end if;
+ if ((case p_source
+   when 'bithumb_notices' then ext~'^[1-9][0-9]{0,11}$' and link='https://feed.bithumb.com/notice/'||ext
+   when 'upbit_notices' then ext~'^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$' and link='https://www.upbit.com/service_center/notice?id='||ext||'&view=share'
+   when 'binance_notices' then ext~'^[a-f0-9]{32}$' and link='https://www.binance.com/en/support/announcement/detail/'||ext end) and f->>'kind'='factor' and f->>'factor'='exchange_notice'
+  and length(f->>'title') between 1 and 300 and length(f::text)<3000 and f->>'importance' in ('normal','high')
+  and jsonb_typeof(p_item->'assets')='array' and p_seen is not null and posted<=updated and updated<=p_seen+interval '5 minutes'
+  and (f->>'noticeModifiedAt')::timestamptz<=updated and stage in ('spot_listing','spot_pair_removal','review','unrelated','notice_revision','krw_listing','delisting_notice','warning','warning_extended','warning_lifted',
+   'wallet_resumption_notice','deposit_resumption_notice','withdrawal_resumption_notice','wallet_pause_notice','deposit_pause_notice','withdrawal_pause_notice')) is not true
+ then raise exception 'invalid_bithumb_notice'; end if;
+ perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(ext,3331));
+ select * into queued from public.event_bithumb_review where external_id=ext and source_id=p_source;
+ select id into eid from public.event_radar_releases where source_id=p_source and external_id=ext for update;
+ select * into prev from public.event_radar_release_versions where event_id=eid order by version desc limit 1;
+ if updated<greatest(queued.source_updated_at,prev.source_updated_at) then return 'unchanged'; end if;
+ if stage in ('review','unrelated') then
+   if stage='review' or eid is not null then
+     insert into public.event_bithumb_review values(ext,f->>'title',posted,updated,p_seen,p_source)
+     on conflict(source_id,external_id) do update set title=excluded.title,source_updated_at=excluded.source_updated_at;
+   elsif queued.external_id is not null then delete from public.event_bithumb_review where external_id=ext and source_id=p_source; end if;
+   if eid is null then return 'unchanged'; end if;
+   ids:=array(select asset_id from public.event_radar_links where event_id=eid order by asset_id);
+   f:=f||jsonb_build_object('status','review','importance','normal','noticeAssets',ids);
+ else
+   ids:=array(select distinct a from jsonb_array_elements_text(p_item->'assets') a order by a);
+   if cardinality(ids) not between 1 and 12 or f->'noticeAssets' is distinct from to_jsonb(ids)
+    or not exists(select 1 from public.event_radar_source_catalog c where c.id=p_source and c.enabled and ids<@c.assets)
+    or exists(select 1 from unnest(ids) a where not exists(select 1 from public.event_radar_assets s where s.id=a and s.enabled))
+    then raise exception 'unverified_bithumb_asset'; end if;
+ end if;
+ if p_source<>'bithumb_notices' and stage not in ('review','unrelated') then
+   if stage not in ('spot_listing','spot_pair_removal','delisting_notice') or
+      jsonb_typeof(f->'chartQuotes') is distinct from 'object' or jsonb_typeof(f->'noticeMarkets') is distinct from 'object' or
+      exists(select 1 from unnest(ids) a where jsonb_typeof(f->'noticeMarkets'->a) is distinct from 'array'
+        or (stage<>'delisting_notice' or (f->'chartQuotes') ? a) and not coalesce((f->'chartQuotes'->>a)~'^[A-Z0-9]{1,12}$',false)
+        or stage<>'delisting_notice' and not ((f->'noticeMarkets'->a) ? (f->'chartQuotes'->>a))) then raise exception 'invalid_notice_markets'; end if;
+ end if;
+ if prev.version is not null and f=prev.facts then return 'unchanged'; end if;
+ if prev.version is not null and p_source<>'binance_notices' and updated=prev.source_updated_at and f->>'status'<>'review' and prev.facts->>'status'<>'review' then return 'conflict'; end if;
+ if stage not in ('review','unrelated') then delete from public.event_bithumb_review where external_id=ext and source_id=p_source; end if;
+ if eid is null then
+   insert into public.event_radar_releases(source_id,external_id,asset_id,first_seen_at)
+    values(p_source,ext,ids[1],coalesce(queued.first_seen_at,p_seen)) returning id into eid;
+ else
+   update public.event_radar_releases set asset_id=ids[1] where id=eid;
+ end if;
+ change:=case when prev.version is null then 'first' when f->'noticeAssets' is distinct from prev.facts->'noticeAssets'
+   or stage='notice_revision' and f->>'title'<>prev.facts->>'title' then 'correction'
+   when f->'noticeMarkets' is distinct from prev.facts->'noticeMarkets' or f->'terms' is distinct from prev.facts->'terms' then 'update'
+   when f->>'status'<>prev.facts->>'status' then 'update' else 'metadata' end;
+ insert into public.event_radar_release_versions(event_id,version,tag,source_url,published_at,source_updated_at,detected_at,change_kind,live_observation,facts,source_event_at)
+ values(eid,coalesce(prev.version,0)+1,(case p_source when 'upbit_notices' then '업비트' when 'binance_notices' then '바이낸스' else '빗썸' end)||' 공지 '||ext,link,coalesce(prev.published_at,queued.published_at,posted),updated,p_seen,change,
+  coalesce((p_item->>'live')::boolean,false) and (p_source<>'binance_notices' or prev.version is null or updated>prev.source_updated_at) and stage not in ('review','unrelated') and queued.external_id is null, f,updated);
+ delete from public.event_radar_links where event_id=eid and not(asset_id=any(ids));
+ insert into public.event_radar_links select eid,unnest(ids) on conflict do nothing;
+ return change;
+end $$;
+revoke all on function public.store_event_radar_fact(text,jsonb,timestamptz) from public,anon,authenticated;
+grant execute on function public.store_event_radar_fact(text,jsonb,timestamptz) to service_role;
+
+alter table public.event_radar_alert_settings add column upbit_alerts boolean not null default false, add column binance_alerts boolean not null default false;
+create function public.set_event_radar_preferences_v5(p_owner uuid,p_asset text,p_releases boolean,p_corrections boolean,p_minimum text,p_quiet_from integer,p_quiet_to integer,p_revision integer,p_security boolean,p_incidents boolean,p_factors boolean,p_bithumb boolean,p_upbit boolean,p_binance boolean)
+returns text language plpgsql security definer set search_path='' as $$
+declare result text;
+begin
+ if (p_upbit or p_binance) and not public.exchange_user_has_coin_pro(p_owner) then return 'forbidden'; end if;
+ if exists(select 1 from (values ('upbit_notices',p_upbit),('binance_notices',p_binance)) as v(id,opted) where opted and not exists(
+   select 1 from public.event_radar_source_catalog c where c.id=v.id and c.enabled and p_asset=any(c.assets))) then return 'forbidden'; end if;
+ result:=public.set_event_radar_preferences_v4(p_owner,p_asset,p_releases,p_corrections,p_minimum,p_quiet_from,p_quiet_to,p_revision,p_security,p_incidents,p_factors,p_bithumb);
+ if result='ok' then update public.event_radar_alert_settings set upbit_alerts=p_upbit,binance_alerts=p_binance where user_id=p_owner and asset_id=p_asset; end if;
+ return result;
+end $$;
+revoke all on function public.set_event_radar_preferences_v5(uuid,text,boolean,boolean,text,integer,integer,integer,boolean,boolean,boolean,boolean,boolean,boolean) from public,anon,authenticated;
+grant execute on function public.set_event_radar_preferences_v5(uuid,text,boolean,boolean,text,integer,integer,integer,boolean,boolean,boolean,boolean,boolean,boolean) to service_role;
+
+create or replace view public.event_radar_eligible with (security_invoker=true) as
+ select s.user_id,s.asset_id,s.changed_at,e.source_id,r.event_id,r.version,r.tag,jsonb_set(r.facts,'{importance}',to_jsonb((case when r.facts->>'kind'='incident' and r.facts->'timeline'->-1 ? 'highAssets' and not ((r.facts->'timeline'->-1->'highAssets') ? s.asset_id) then 'normal' else r.facts->>'importance' end)::text)) as facts,r.change_kind,r.published_at,r.live_observation,
+ case when r.change_kind='first' then r.published_at else coalesce(r.source_event_at,r.source_updated_at) end as effective_at
+ from public.event_radar_alert_settings s join public.event_radar_assets a on a.id=s.asset_id and a.enabled
+ join public.event_radar_links l on l.asset_id=s.asset_id join public.event_radar_releases e on e.id=l.event_id
+ join public.event_radar_source_catalog c on c.id=e.source_id and c.enabled
+ join public.event_radar_release_versions r on r.event_id=e.id
+ where (s.minimum='normal' or (case when r.facts->>'kind'='incident' and r.facts->'timeline'->-1 ? 'highAssets' and not ((r.facts->'timeline'->-1->'highAssets') ? s.asset_id) then 'normal' else r.facts->>'importance' end)='high' or r.change_kind in ('update','correction','tag_changed') and exists(select 1 from public.event_radar_inbox prev where prev.user_id=s.user_id and prev.event_id=r.event_id and prev.asset_id=s.asset_id and prev.version<r.version and not prev.replay))
+ and case r.facts->>'kind' when 'release' then (s.releases and r.change_kind='first' or s.corrections and r.change_kind='tag_changed')
+ when 'factor' then (r.facts->>'factor'='exchange_notice' and (case e.source_id when 'upbit_notices' then s.upbit_alerts when 'binance_notices' then s.binance_alerts when 'bithumb_notices' then s.bithumb_alerts else false end) and r.facts->>'status'<>'review' and r.change_kind in ('first','update','correction')) or s.factor_alerts and ((r.facts->>'factor'='escrow' and r.facts->>'status' in ('executed','cancelled')) or r.facts->>'factor'='governance') and r.change_kind in ('first','update','correction')
+ when 'advisory' then s.security_advisories and (r.change_kind in ('first','update') or s.corrections and r.change_kind='correction')
+ when 'incident' then s.exchange_incidents and (r.facts->'timeline'->-1->'assets') ? s.asset_id and (r.change_kind in ('first','update') or s.corrections and r.change_kind='correction') else false end
+ and (s.quiet_from is null or (s.quiet_from<s.quiet_to and extract(hour from now() at time zone 'Asia/Seoul') not between s.quiet_from and s.quiet_to-1)
+ or (s.quiet_from>s.quiet_to and extract(hour from now() at time zone 'Asia/Seoul') between s.quiet_to and s.quiet_from-1))
+ and not exists(select 1 from public.event_radar_release_versions n where n.event_id=r.event_id and n.version>r.version and n.change_kind<>'metadata')
+ and not exists(select 1 from public.account_deletion_requests d where d.user_id=s.user_id and d.status in ('pending','processing','failed'))
+ and public.exchange_user_has_coin_pro(s.user_id);
+
+alter table public.event_bithumb_frames add column quote_asset text not null default 'KRW';
+create function public.claim_listing_frame(p_source text)
+returns jsonb language plpgsql security invoker set search_path='' as $$
+declare job record; key uuid:=gen_random_uuid();
+begin
+ if not pg_catalog.pg_try_advisory_xact_lock(82615013) then return null; end if;
+ select e.id,l.asset_id,v.published_at,v.facts->'chartQuotes'->>l.asset_id as quote into job from public.event_radar_releases e
+ join public.event_radar_source_catalog c on c.id=e.source_id and c.enabled
+ join public.event_radar_links l on l.event_id=e.id
+ join lateral(select r.published_at,r.facts from public.event_radar_release_versions r where r.event_id=e.id order by r.version desc limit 1) v on true
+ left join public.event_bithumb_frames b on b.event_id=e.id and b.asset_id=l.asset_id
+ where e.source_id=p_source and p_source in ('upbit_notices','binance_notices') and v.facts->'chartQuotes' ? l.asset_id and v.facts->>'status'<>'review' and (b.quote_asset is distinct from v.facts->'chartQuotes'->>l.asset_id or not coalesce(b.complete,false) and (b.next_attempt is null or b.next_attempt<=now())) and (b.lease_until is null or b.lease_until<=now())
+ order by b.next_attempt nulls first,v.published_at desc,e.id,l.asset_id limit 1;
+ if not found then return null; end if;
+ insert into public.event_bithumb_frames as existing(event_id,asset_id,quote_asset,lease,lease_until) values(job.id,job.asset_id,job.quote,key,now()+interval '2 minutes')
+ on conflict(event_id,asset_id) do update set bars=case when existing.quote_asset=job.quote then existing.bars else '{}'::jsonb end,
+  checked_at=case when existing.quote_asset=job.quote then existing.checked_at end,complete=false,quote_asset=job.quote,lease=key,lease_until=excluded.lease_until;
+ return jsonb_build_object('id',job.id,'asset',job.asset_id,'published',job.published_at,'lease',key,'source',p_source,'quote',job.quote);
+end $$;
+
+revoke all on function public.claim_listing_frame(text) from public,anon,authenticated;
+grant execute on function public.claim_listing_frame(text) to service_role;
+create or replace function public.claim_event_radar_notice(p_owner uuid,p_token uuid,p_replay_event uuid default null)
+returns jsonb language plpgsql security definer set search_path='' as $$
+declare notice jsonb; headline text;
+begin
+ notice:=public.claim_event_radar_notice_core(p_owner,p_token,p_replay_event);
+ if notice->>'source' in ('bithumb_notices','upbit_notices','binance_notices') then
+   select left(v.facts->>'title',120) into strict headline from public.event_radar_notices n
+   join public.event_radar_release_versions v on (v.event_id,v.version)=(n.event_id,n.version)
+   where n.id=(notice->>'id')::uuid and n.user_id=p_owner;
+   notice:=jsonb_set(notice,'{tag}',to_jsonb(headline));
+ end if;
+ return notice;
+end $$;
+revoke all on function public.claim_event_radar_notice(uuid,uuid,uuid) from public,anon,authenticated;
+grant execute on function public.claim_event_radar_notice(uuid,uuid,uuid) to service_role;
+notify pgrst,'reload schema';
+
+-- A settings refresh is not a new device binding. Keep last_registered_at as the heartbeat.
+alter table public.push_tokens add column radar_bound_at timestamptz;
+create function public.track_event_device_binding()
+returns trigger language plpgsql security invoker set search_path='' as $$
+begin
+ if tg_op='INSERT' then
+   new.radar_bound_at:=new.last_registered_at;
+ elsif (old.user_id,old.enabled,old.token) is distinct from (new.user_id,new.enabled,new.token) then
+   new.radar_bound_at:=greatest(clock_timestamp(),coalesce(old.radar_bound_at,old.last_registered_at)+interval '1 millisecond');
+ else
+   new.radar_bound_at:=coalesce(old.radar_bound_at,old.last_registered_at);
+ end if;
+ return new;
+end $$;
+revoke all on function public.track_event_device_binding() from public,anon,authenticated;
+create trigger event_device_binding before insert or update on public.push_tokens
+for each row execute function public.track_event_device_binding();
+
+create or replace function public.claim_event_radar_notice(p_owner uuid,p_token uuid,p_replay_event uuid default null)
+returns jsonb language plpgsql security definer set search_path='' as $$
+declare notice jsonb; headline text; market_list jsonb; stage text; bound_at timestamptz;
+begin
+ notice:=public.claim_event_radar_notice_core(p_owner,p_token,p_replay_event);
+ if notice is null then return null; end if;
+ select coalesce(t.radar_bound_at,t.last_registered_at) into strict bound_at from public.push_tokens t where t.id=p_token and t.user_id=p_owner and t.enabled;
+ notice:=jsonb_set(notice,'{bindingTime}',to_jsonb(floor(extract(epoch from bound_at)*1000)::bigint));
+ if notice->>'source' in ('upbit_notices','binance_notices','bithumb_notices') then
+   select left(v.facts->>'title',120),v.facts->'noticeMarkets'->(notice->>'asset'),v.facts->>'status' into strict headline,market_list,stage from public.event_radar_notices n
+   join public.event_radar_release_versions v on (v.event_id,v.version)=(n.event_id,n.version)
+   where n.id=(notice->>'id')::uuid and n.user_id=p_owner;
+   notice:=notice||jsonb_build_object('tag',headline,'stage',stage,'markets',market_list);
+ end if;
+ return notice;
+end $$;
+notify pgrst,'reload schema';
+
+-- Share each observed spot candle across events that refer to the same market.
+create table public.event_spot_weeks (
+ venue text not null check (venue in ('upbit','bithumb','binance')),
+ asset text not null references public.event_radar_assets(id),
+ quote text not null check (quote ~ '^[A-Z0-9]{1,12}$'),
+ week_start timestamptz not null,
+ bars jsonb not null default '{}',
+ covered_until timestamptz, checked_at timestamptz, next_attempt timestamptz,
+ lease uuid, lease_until timestamptz, error_code text,
+ primary key(venue,asset,quote,week_start),
+ check (week_start=date_bin(interval '7 days',week_start,timestamptz '2000-01-03 00:00Z')),
+ check (covered_until between week_start and week_start+interval '168 hours')
+);
+alter table public.event_spot_weeks enable row level security;
+revoke all on public.event_spot_weeks from public,anon,authenticated;
+grant select,insert,update on public.event_spot_weeks to service_role;
+
+create function public.schedule_event_spot_weeks(p_sources text[],p_reference_assets text[])
+returns int language plpgsql security invoker set search_path='' as $$
+declare added int;
+begin
+ with markets as (
+  select l.asset_id,case when e.source_id in ('bithumb_notices','upbit_notices','binance_notices') then split_part(e.source_id,'_',1) else 'binance' end venue,
+    case when e.source_id='bithumb_notices' then 'KRW' when e.source_id in ('upbit_notices','binance_notices') then v.facts->'chartQuotes'->>l.asset_id else 'USDT' end quote,
+    case when v.facts->>'dateOnly'='true' or v.facts->>'observationOnly'='true' then e.first_seen_at else v.published_at end anchor
+  from public.event_radar_releases e join public.event_radar_source_catalog c on c.id=e.source_id and c.enabled
+  join public.event_radar_links l on l.event_id=e.id join public.event_radar_assets a on a.id=l.asset_id and a.enabled and a.market_scope='crypto'
+  cross join lateral(select facts,published_at from public.event_radar_release_versions where event_id=e.id order by version desc limit 1) v
+  where e.source_id=any(p_sources) and coalesce(v.facts->>'status','')<>'review'
+    and (e.source_id in ('upbit_notices','binance_notices','bithumb_notices') or l.asset_id=any(p_reference_assets))
+ )
+ insert into public.event_spot_weeks(venue,asset,quote,week_start)
+ select distinct m.venue,m.asset_id,m.quote,w from markets m
+ cross join lateral generate_series(date_bin(interval '7 days',m.anchor-interval '1 hour',timestamptz '2000-01-03 00:00Z'),
+   date_bin(interval '7 days',date_bin(interval '1 hour',m.anchor,timestamptz '2000-01-03 00:00Z')+interval '168 hours'-interval '1 second',timestamptz '2000-01-03 00:00Z'),interval '168 hours') w
+ where m.quote ~ '^[A-Z0-9]{1,12}$' and m.anchor<=now()
+ on conflict do nothing;
+ get diagnostics added=row_count;
+ return added;
+end $$;
+
+create function public.claim_event_spot_week(p_venue text)
+returns jsonb language plpgsql security invoker set search_path='' as $$
+declare job public.event_spot_weeks; last_closed timestamptz:=date_bin(interval '1 hour',now(),timestamptz '2000-01-03 00:00Z');
+begin
+ select * into job from public.event_spot_weeks
+ where venue=p_venue and week_start<last_closed and coalesce(covered_until,week_start)<least(week_start+interval '168 hours',last_closed)
+   and (next_attempt is null or next_attempt<=now()) and (lease_until is null or lease_until<=now())
+ order by week_start desc,checked_at nulls first,asset,quote limit 1 for update skip locked;
+ if not found then return null; end if;
+ update public.event_spot_weeks set lease=gen_random_uuid(),lease_until=now()+interval '90 seconds'
+ where (venue,asset,quote,week_start)=(job.venue,job.asset,job.quote,job.week_start) returning * into job;
+ return jsonb_build_object('venue',job.venue,'asset',job.asset,'quote',job.quote,'week',job.week_start,'lease',job.lease,
+   'start',coalesce(job.covered_until,job.week_start),'end',least(job.week_start+interval '168 hours',last_closed));
+end $$;
+
+create function public.finish_event_spot_week(p_lease uuid,p_end timestamptz,p_bars jsonb,p_error text default null,p_retry timestamptz default null)
+returns boolean language plpgsql security invoker set search_path='' as $$
+declare job public.event_spot_weeks; observed timestamptz:=clock_timestamp(); item jsonb; t timestamptz; additions jsonb:='{}'; key text;
+begin
+ select * into job from public.event_spot_weeks where lease=p_lease and lease_until>observed for update;
+ if not found then return false; end if;
+ if p_error is not null then
+   update public.event_spot_weeks set error_code=left(p_error,60),next_attempt=greatest(observed+interval '5 minutes',p_retry),lease=null,lease_until=null where lease=p_lease;
+   return true;
+ end if;
+ if (jsonb_typeof(p_bars)='array' and jsonb_array_length(p_bars)<=168 and p_end>coalesce(job.covered_until,job.week_start)
+   and p_end<=least(observed,job.week_start+interval '168 hours') and p_end=date_bin(interval '1 hour',p_end,job.week_start)) is not true then raise exception 'invalid_spot_interval'; end if;
+ for item in select value from jsonb_array_elements(p_bars) loop
+   t:=(item->>'start')::timestamptz;
+   if (t>=coalesce(job.covered_until,job.week_start) and t+interval '1 hour'<=p_end and t=date_bin(interval '1 hour',t,job.week_start)
+    and jsonb_typeof(item->'close')='number' and (item->>'close')::numeric>0 and jsonb_typeof(item->'volume')='number' and (item->>'volume')::numeric>0) is not true
+     then raise exception 'invalid_spot_bar'; end if;
+   key:=to_char(t at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"');
+   if additions ? key then raise exception 'duplicate_spot_bar'; end if;
+   additions:=additions||jsonb_build_object(key,jsonb_build_object('close',item->'close','volume',item->'volume','observed',observed));
+ end loop;
+ update public.event_spot_weeks set bars=additions||bars,covered_until=p_end,checked_at=observed,error_code=null,next_attempt=null,lease=null,lease_until=null where lease=p_lease;
+ return true;
+end $$;
+create unique index event_spot_weeks_active_lease on public.event_spot_weeks(lease) where lease is not null;
+revoke all on function public.schedule_event_spot_weeks(text[],text[]),public.claim_event_spot_week(text),public.finish_event_spot_week(uuid,timestamptz,jsonb,text,timestamptz) from public,anon,authenticated;
+grant execute on function public.schedule_event_spot_weeks(text[],text[]),public.claim_event_spot_week(text),public.finish_event_spot_week(uuid,timestamptz,jsonb,text,timestamptz) to service_role;
+notify pgrst,'reload schema';
+
+insert into public.event_radar_source_catalog(id,assets,family,interval_minutes,issuer_cik)
+select 'earnings_'||a.id,array[a.id],'reference',360,c.issuer_cik from public.event_radar_assets a
+join public.event_radar_source_catalog c on c.id='filings_'||a.id
+where a.market_scope='stocks' and a.id not in ('tsm','asml','nvo','tte','bhp');
+
+create function public.validate_event_quarter() returns trigger language plpgsql set search_path='' as $$
+declare cik text; f jsonb:=new.facts; numbers jsonb:=f->'values'; base text;
+begin
+ select c.issuer_cik into strict cik from public.event_radar_source_catalog c where c.id=new.source_id and c.enabled;
+ base:='https://www.sec.gov/Archives/edgar/data/'||cik::bigint::text||'/'||replace(new.external_id,'-','')||'/';
+ if (new.subject='sec:'||cik and f->>'cik'=cik and f->>'accession'=new.external_id and new.external_id~'^[0-9]{10}-[0-9]{2}-[0-9]{6}$'
+   and f->>'form' in ('10-Q','10-K','10-Q/A','10-K/A') and starts_with(new.url,base) and substr(new.url,length(base)+1)~'^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.html?$'
+   and f->>'start'~'^[0-9]{4}-[0-9]{2}-[0-9]{2}$' and f->>'end'~'^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+   and (f->>'end')::date-(f->>'start')::date between 77 and 99 and (f->>'end')::date<=(new.source_at at time zone 'UTC')::date
+   and new.source_at<=new.observed_at+interval '5 minutes' and jsonb_typeof(numbers)='object' and numbers<>'{}' and numbers-'eps'-'contractRevenue'='{}'
+   and (not numbers ? 'eps' or jsonb_typeof(numbers->'eps')='number') and (not numbers ? 'contractRevenue' or jsonb_typeof(numbers->'contractRevenue')='number')
+   and jsonb_typeof(f->'items')='array') is not true then raise exception 'invalid_quarter_evidence'; end if;
+ return new;
+end $$;
+create trigger event_quarter_evidence before insert or update on public.event_radar_observations
+ for each row when (left(new.source_id,9)='earnings_') execute function public.validate_event_quarter();
+revoke all on function public.validate_event_quarter() from public,anon,authenticated;
+notify pgrst,'reload schema';
+
+alter table public.event_spot_weeks drop constraint event_spot_weeks_venue_check;
+alter table public.event_spot_weeks add check (venue in ('binance','upbit','bithumb','alpaca_iex','alpaca_sip'));
+
+create function public.schedule_event_equity_weeks(p_sources text[],p_venue text)
+returns int language plpgsql security invoker set search_path='' as $$
+declare added int;
+begin
+ if p_venue not in ('alpaca_iex','alpaca_sip') or p_venue is null then raise exception 'invalid_equity_venue'; end if;
+ insert into public.event_spot_weeks(venue,asset,quote,week_start)
+ select distinct p_venue,a.id,'USD',w from public.event_radar_observations o
+ join public.event_radar_source_catalog c on c.id=o.source_id and c.enabled and c.id=any(p_sources)
+ join public.event_radar_assets a on a.id=any(c.assets) and a.enabled and a.market_scope='stocks'
+ cross join lateral generate_series(date_bin(interval '7 days',o.source_at-interval '1 hour',timestamptz '2000-01-03 00:00Z'),
+   date_bin(interval '7 days',date_bin(interval '1 hour',o.source_at,timestamptz '2000-01-03 00:00Z')+interval '168 hours'-interval '1 second',timestamptz '2000-01-03 00:00Z'),interval '168 hours') w
+ where (o.source_id='filings_'||a.id or o.source_id='earnings_'||a.id) and o.subject='sec:'||c.issuer_cik and o.source_at<=now()
+ on conflict do nothing;
+ get diagnostics added=row_count;
+ return added;
+end $$;
+revoke all on function public.schedule_event_equity_weeks(text[],text) from public,anon,authenticated;
+grant execute on function public.schedule_event_equity_weeks(text[],text) to service_role;
+notify pgrst,'reload schema';
+
+-- One upstream SEC limit applies to filings and XBRL company facts across issuers.
+create or replace function public.claim_event_radar_source(p_source text)
+returns jsonb language plpgsql security invoker set search_path = '' as $$
+declare
+  claimed public.event_radar_source_state;
+begin
+  if not exists(select 1 from public.event_radar_source_catalog where id=p_source and enabled) then raise exception 'unknown source'; end if;
+  if exists(select 1 from public.event_radar_source_state paused
+    where paused.error_code in ('http_403','http_429') and paused.next_attempt_at>now()
+    and ((left(p_source,8)='filings_' or left(p_source,9)='earnings_' or p_source='sec_nvda')
+      and (left(paused.id,8)='filings_' or left(paused.id,9)='earnings_' or paused.id='sec_nvda')
+    or (p_source like 'project!_%' escape '!' or p_source in ('bitcoin_core','geth_releases','geth_security','geth_citations'))
+      and (paused.id like 'project!_%' escape '!' or paused.id in ('bitcoin_core','geth_releases','geth_security','geth_citations'))))
+    then return null; end if;
+  insert into public.event_radar_source_state as s (id,last_attempt,ok,lease_id,lease_until)
+    values (p_source,now(),false,gen_random_uuid(),now()+interval '2 minutes')
+  on conflict(id) do update set last_attempt=now(),lease_id=gen_random_uuid(),lease_until=now()+interval '2 minutes'
+    where (s.lease_until is null or s.lease_until <= now()) and (s.next_attempt_at is null or s.next_attempt_at <= now())
+  returning * into claimed;
+  if claimed.id is null then return null; end if;
+  return jsonb_build_object('lease',claimed.lease_id,'lastSuccess',claimed.last_success,'page',claimed.cursor_page,'etag',claimed.page_etag,'coveredUntil',claimed.covered_until,'hashes',case when p_source='bitcoin_chain' then (select coalesce(jsonb_agg(sample.hash),'[]'::jsonb) from (
+     select candidates.hash from (select o.facts->>'hash' as hash,max(o.source_at) as latest from public.event_radar_observations o where o.source_id='midgard_actions' group by 1 order by latest desc limit 12) candidates
+     left join lateral(select obs.facts,obs.observed_at from public.event_radar_observations obs where obs.source_id='bitcoin_chain' and obs.external_id=candidates.hash order by obs.observed_at desc limit 1) prev on true
+     where prev.observed_at is null or (prev.facts->>'confirmations')::bigint<6 or (prev.facts->>'status'='not_found' and (prev.facts->>'retryAfter')::timestamptz<=now()) order by prev.observed_at nulls first,candidates.latest desc limit 2) sample) end);
+end
+$$;
+notify pgrst,'reload schema';
+
+-- Keep a separate official follow-up on the original spot listing's event and receipt URL.
+alter function public.store_event_radar_fact(text,jsonb,timestamptz) rename to store_event_radar_listing_fact;
+create function public.store_event_radar_fact(p_source text,p_item jsonb,p_seen timestamptz)
+returns text language plpgsql security invoker set search_path='' as $$
+declare
+ parent text:=p_item->>'relatedListing'; code text:=p_item->>'externalId'; eid uuid;
+ prior public.event_radar_release_versions; first_version public.event_radar_release_versions;
+ follow jsonb; facts jsonb; posted timestamptz; modified timestamptz; material text;
+begin
+ if p_source<>'binance_notices' then return public.store_event_radar_listing_fact(p_source,p_item,p_seen); end if;
+ if parent is null then
+   if (p_item->'facts') ? 'listingFollowup' then raise exception 'unexpected_listing_followup'; end if;
+   perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(code,3331));
+   select v.* into prior from public.event_radar_releases e join public.event_radar_release_versions v on v.event_id=e.id
+    where e.source_id=p_source and e.external_id=code order by v.version desc limit 1;
+   -- Re-fetching the original article cannot undo an independently published postponement.
+   if prior.facts ? 'listingFollowup' and p_item->'facts'->>'status'='spot_listing' then
+     if (p_item->>'updated')::timestamptz<=prior.source_updated_at then return 'unchanged'; end if;
+     p_item:=jsonb_set(p_item,'{facts}',(p_item->'facts')||jsonb_build_object('listingFollowup',prior.facts->'listingFollowup','importance','high'));
+   end if;
+   return public.store_event_radar_listing_fact(p_source,p_item,p_seen);
+ end if;
+ posted:=(p_item->>'published')::timestamptz;
+ modified:=(p_item->>'updated')::timestamptz;
+ if (parent~'^[0-9a-f]{32}$' and code~'^[0-9a-f]{32}$' and parent<>code
+   and p_item->>'url'='https://www.binance.com/en/support/announcement/detail/'||code
+   and p_item->'facts'->>'title' like '% Listing Will Be Postponed' and length(p_item->'facts'->>'title') between 1 and 300
+   and posted<=modified and modified<=p_seen+interval '5 minutes') is not true then raise exception 'invalid_listing_followup'; end if;
+ perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(parent,3331));
+ select id into strict eid from public.event_radar_releases where source_id=p_source and external_id=parent for update;
+ select v.* into strict first_version from public.event_radar_release_versions v where v.event_id=eid and v.facts->>'status'='spot_listing' order by v.version asc limit 1;
+ select * into strict prior from public.event_radar_release_versions where event_id=eid order by version desc limit 1;
+ if (first_version.published_at<posted and prior.facts->>'status'='spot_listing' and p_item->'assets'=prior.facts->'noticeAssets'
+     and jsonb_array_length(p_item->'assets')=1 and exists(select 1 from public.event_radar_source_catalog c
+        where c.id=p_source and c.enabled and p_item->'assets'->>0=any(c.assets))) is not true then raise exception 'listing_followup_parent_mismatch'; end if;
+ follow:=jsonb_build_object('code',code,'title',p_item->'facts'->>'title','publishedAt',posted,'modifiedAt',modified,'status','postponed');
+ if prior.facts->'listingFollowup'=follow or (prior.facts->'listingFollowup'->>'publishedAt')::timestamptz>posted
+   or (prior.facts->'listingFollowup'->>'code'=code and (prior.facts->'listingFollowup'->>'modifiedAt')::timestamptz>=modified) then return 'unchanged'; end if;
+ material:=case when prior.facts ? 'listingFollowup' then 'metadata' else 'update' end;
+ facts:=prior.facts||jsonb_build_object('listingFollowup',follow,'importance','high');
+ insert into public.event_radar_release_versions(event_id,version,tag,source_url,published_at,source_updated_at,detected_at,change_kind,live_observation,facts,source_event_at)
+ values(eid,prior.version+1,prior.tag,first_version.source_url,first_version.published_at,greatest(prior.source_updated_at,modified),p_seen,material,
+   coalesce((p_item->>'live')::boolean,false) and material='update',facts,posted);
+ return material;
+end $$;
+revoke all on function public.store_event_radar_fact(text,jsonb,timestamptz) from public,anon,authenticated;
+grant execute on function public.store_event_radar_fact(text,jsonb,timestamptz) to service_role;
+
+-- Select the headline belonging to the claimed immutable version.
+alter function public.claim_event_radar_notice(uuid,uuid,uuid) rename to claim_event_radar_bound_notice;
+create function public.claim_event_radar_notice(p_owner uuid,p_token uuid,p_replay_event uuid default null)
+returns jsonb language plpgsql security definer set search_path='' as $$
+declare notice jsonb; change jsonb;
+begin
+ notice:=public.claim_event_radar_bound_notice(p_owner,p_token,p_replay_event);
+ if notice->>'source'='binance_notices' then
+   select v.facts->'listingFollowup' into change from public.event_radar_notices n
+    join public.event_radar_release_versions v on (n.event_id,n.version)=(v.event_id,v.version)
+    where n.id=(notice->>'id')::uuid and n.user_id=p_owner;
+   if change is not null then notice:=notice||jsonb_build_object('tag',left(change->>'title',120),'stage','listing_postponed','followupPublished',change->>'publishedAt'); end if;
+ end if;
+ return notice;
+end $$;
+revoke all on function public.claim_event_radar_notice(uuid,uuid,uuid) from public,anon,authenticated;
+grant execute on function public.claim_event_radar_notice(uuid,uuid,uuid) to service_role;
+notify pgrst,'reload schema';
+
+-- A stock alert is a receipt for a validated issuer filing. Every accession has one stable event.
+create function public.record_filing_event(observation public.event_radar_observations, live boolean)
+returns void language plpgsql security invoker set search_path='' as $$
+declare asset text; eid uuid; f jsonb:=observation.facts; importance text;
+begin
+ select a.id into asset from public.event_radar_assets a join public.event_radar_source_catalog c on c.id='filings_'||a.id and c.enabled
+ where a.market_scope='stocks' and a.enabled and c.id=observation.source_id and c.issuer_cik=f->>'cik'
+   and f->>'accession'=observation.external_id and observation.subject='sec:'||c.issuer_cik;
+ if not found then return; end if;
+ insert into public.event_radar_releases(source_id,external_id,asset_id,first_seen_at)
+ values(observation.source_id,observation.external_id,asset,observation.observed_at)
+ on conflict(source_id,external_id) do nothing returning id into eid;
+ if eid is null then return; end if;
+ importance:=case when f->>'form' in ('8-K','8-K/A') and (f->'items') ?| array['1.03','3.01','4.02'] then 'high' else 'normal' end;
+ insert into public.event_radar_release_versions(event_id,version,tag,source_url,published_at,source_updated_at,detected_at,change_kind,live_observation,facts,source_event_at)
+ values(eid,1,f->>'form',observation.url,observation.source_at,observation.source_at,observation.observed_at,'first',live,
+   jsonb_build_object('kind','filing','importance',importance,'disclosure',jsonb_build_object('issuer',upper(asset),'form',f->>'form','accession',observation.external_id,'items',f->'items')),observation.source_at);
+end $$;
+create function public.index_verified_filing() returns trigger language plpgsql security invoker set search_path='' as $$
+begin
+ perform public.record_filing_event(new,exists(select 1 from public.event_radar_source_state s where s.id=new.source_id and s.last_success is not null
+   and new.source_at between greatest(s.last_success-interval '15 minutes',new.observed_at-interval '1 hour') and new.observed_at));
+ return new;
+end $$;
+create trigger event_stock_filing after insert on public.event_radar_observations for each row
+ when (left(new.source_id,8)='filings_' and left(new.source_id,12)<>'filings_etp_') execute function public.index_verified_filing();
+do $$ declare obs public.event_radar_observations; begin
+ for obs in select distinct on(o.source_id,o.external_id) o.* from public.event_radar_observations o
+   where left(o.source_id,8)='filings_' and left(o.source_id,12)<>'filings_etp_' order by o.source_id,o.external_id,o.observed_at
+ loop perform public.record_filing_event(obs,false); end loop;
+end $$;
+revoke all on function public.record_filing_event(public.event_radar_observations,boolean),public.index_verified_filing() from public,anon,authenticated;
+grant execute on function public.record_filing_event(public.event_radar_observations,boolean) to service_role;
+
+create function public.event_user_has_stock_access(p_owner uuid) returns boolean
+language sql stable security definer set search_path='' as $$
+ select exists(select 1 from auth.users u where u.id=p_owner and u.raw_app_meta_data->>'role'='admin')
+ or exists(select 1 from public.subscriptions s where s.user_id=p_owner and s.status in ('active','trialing','canceled')
+   and s.revoked_at is null and s.current_period_end>now() and (s.market_scope in ('stocks','bundle') or
+   coalesce(s.market_scope,'') not in ('stocks','bundle','crypto') and s.plan in ('member','premium','stocks_monthly','stocks_yearly','bundle_monthly','bundle_yearly')))
+$$;
+alter table public.event_radar_alert_settings add column filing_reports boolean not null default false,add column filing_current boolean not null default false,add column filing_amendments boolean not null default false;
+create function public.set_event_filing_preferences(p_owner uuid,p_asset text,p_reports boolean,p_current boolean,p_amendments boolean,p_minimum text,p_quiet_from integer,p_quiet_to integer,p_revision integer)
+returns text language plpgsql security definer set search_path='' as $$
+declare prior int;
+begin
+ perform pg_advisory_xact_lock(hashtextextended(p_owner::text,719));
+ if not exists(select 1 from public.event_watchlist w join public.event_radar_assets a on a.id=w.asset_id and a.enabled and a.market_scope='stocks'
+   join public.event_radar_source_catalog c on c.id='filings_'||a.id and c.enabled where w.user_id=p_owner and w.asset_id=p_asset)
+   or exists(select 1 from public.account_deletion_requests d where d.user_id=p_owner and d.status in ('pending','processing','failed')) then return 'unavailable'; end if;
+ if (p_reports or p_current or p_amendments) and not public.event_user_has_stock_access(p_owner) then return 'forbidden'; end if;
+ select revision into prior from public.event_radar_alert_settings where user_id=p_owner and asset_id=p_asset;
+ if p_revision is distinct from coalesce(prior,0) then return 'conflict'; end if;
+ insert into public.event_radar_alert_settings as s(user_id,asset_id,releases,corrections,minimum,quiet_from,quiet_to,filing_reports,filing_current,filing_amendments)
+ values(p_owner,p_asset,false,false,p_minimum,p_quiet_from,p_quiet_to,p_reports,p_current,p_amendments)
+ on conflict(user_id,asset_id) do update set filing_reports=excluded.filing_reports,filing_current=excluded.filing_current,filing_amendments=excluded.filing_amendments,
+   minimum=excluded.minimum,quiet_from=excluded.quiet_from,quiet_to=excluded.quiet_to,changed_at=now(),revision=s.revision+1;
+ return 'ok';
+end $$;
+revoke all on function public.event_user_has_stock_access(uuid),public.set_event_filing_preferences(uuid,text,boolean,boolean,boolean,text,integer,integer,integer) from public,anon,authenticated;
+grant execute on function public.event_user_has_stock_access(uuid),public.set_event_filing_preferences(uuid,text,boolean,boolean,boolean,text,integer,integer,integer) to service_role;
+
+alter view public.event_radar_eligible rename to event_radar_coin_eligible;
+create view public.event_radar_eligible with (security_invoker=true) as
+ select q.*,'crypto'::text as device_market,'crypto'::text as budget_market from public.event_radar_coin_eligible q
+ union all
+ select s.user_id,s.asset_id,s.changed_at,e.source_id,r.event_id,r.version,r.tag,r.facts,r.change_kind,r.published_at,r.live_observation,r.published_at,
+   'stocks'::text,'global'::text
+ from public.event_radar_alert_settings s join public.event_radar_assets a on a.id=s.asset_id and a.enabled and a.market_scope='stocks'
+ join public.event_radar_releases e on e.asset_id=a.id and e.source_id='filings_'||a.id
+ join public.event_radar_source_catalog c on c.id=e.source_id and c.enabled
+ join public.event_radar_release_versions r on r.event_id=e.id and r.version=1 and r.facts->>'kind'='filing'
+ where (case when right(r.tag,2)='/A' then s.filing_amendments when r.tag in ('8-K','6-K') then s.filing_current else s.filing_reports end)
+   and (s.minimum='normal' or r.facts->>'importance'='high')
+   and (s.quiet_from is null or (s.quiet_from<s.quiet_to and extract(hour from now() at time zone 'Asia/Seoul') not between s.quiet_from and s.quiet_to-1)
+     or (s.quiet_from>s.quiet_to and extract(hour from now() at time zone 'Asia/Seoul') between s.quiet_to and s.quiet_from-1))
+   and not exists(select 1 from public.account_deletion_requests d where d.user_id=s.user_id and d.status in ('pending','processing','failed'))
+   and public.event_user_has_stock_access(s.user_id);
+revoke all on public.event_radar_eligible from public,anon,authenticated;
+grant select on public.event_radar_eligible to service_role;
+
+create or replace function public.deliver_event_radar_inbox(p_sources text[],p_owner uuid default null,p_replay uuid default null)
+returns int language plpgsql security definer set search_path='' as $$
+declare item record; inserted int:=0; budget_day date:=(now() at time zone 'Asia/Seoul')::date; critical boolean; can_push boolean; new_id uuid;
+begin
+ if p_replay is not null and p_owner is null then raise exception 'replay_requires_owner'; end if;
+ for item in select distinct on(q.user_id,q.event_id) q.* from public.event_radar_eligible q
+ where q.source_id=any(p_sources) and (p_owner is null or q.user_id=p_owner) and
+ (q.event_id=p_replay or p_replay is null and q.live_observation and q.effective_at between greatest(q.changed_at,now()-interval '1 hour') and now())
+ and not exists(select 1 from public.event_radar_inbox b where b.user_id=q.user_id and b.event_id=q.event_id and b.version=q.version and b.replay=(p_replay is not null))
+ and (exists(select 1 from public.event_radar_inbox prev where prev.user_id=q.user_id and prev.event_id=q.event_id and prev.version<q.version and prev.replay=(p_replay is not null)) or not exists(select 1 from public.news_alert_budgets b where b.user_id=q.user_id and b.market=q.budget_market and b.budget_date=budget_day and
+ (b.ordinary_count+b.critical_count>=3 or case when q.facts->>'importance'='high' then b.critical_count>=1 else b.ordinary_count>=2 or b.last_ordinary_claimed_at>now()-interval '6 hours' end)))
+ order by q.user_id,q.event_id,(q.facts->>'importance'='high') desc,q.effective_at desc,q.asset_id limit 250
+ loop
+   perform pg_advisory_xact_lock(hashtextextended(item.user_id::text,719));
+   if not exists(select 1 from public.event_radar_eligible q where q.user_id=item.user_id and q.event_id=item.event_id and q.version=item.version and q.asset_id=item.asset_id and q.changed_at=item.changed_at) then continue; end if;
+   critical:=item.facts->>'importance'='high';
+   insert into public.news_alert_budgets(user_id,market,budget_date) values(item.user_id,item.budget_market,budget_day) on conflict do nothing;
+   perform 1 from public.news_alert_budgets where user_id=item.user_id and market=item.budget_market and budget_date=budget_day for update;
+   can_push:=exists(select 1 from public.news_alert_budgets where user_id=item.user_id and market=item.budget_market and budget_date=budget_day and ordinary_count+critical_count<3 and
+     (critical and critical_count<1 or not critical and ordinary_count<2 and (last_ordinary_claimed_at is null or last_ordinary_claimed_at<=now()-interval '6 hours')));
+   if not can_push and not exists(select 1 from public.event_radar_inbox prev where prev.user_id=item.user_id and prev.event_id=item.event_id and prev.version<item.version and prev.replay=(p_replay is not null)) then continue; end if;
+   insert into public.event_radar_inbox(user_id,event_id,version,asset_id,replay,push_eligible) values(item.user_id,item.event_id,item.version,item.asset_id,p_replay is not null,can_push) on conflict do nothing returning id into new_id;
+   if found then
+     inserted:=inserted+1;
+     if can_push then update public.news_alert_budgets set ordinary_count=ordinary_count+case when critical then 0 else 1 end,
+     critical_count=critical_count+case when critical then 1 else 0 end,last_ordinary_claimed_at=case when critical then last_ordinary_claimed_at else now() end,
+     last_critical_claimed_at=case when critical then now() else last_critical_claimed_at end,updated_at=now() where user_id=item.user_id and market=item.budget_market and budget_date=budget_day;
+     end if;
+   end if;
+ end loop;
+ return inserted;
+end $$;
+
+create or replace function public.claim_event_radar_notice_core(p_owner uuid,p_token uuid,p_replay_event uuid default null)
+returns jsonb language plpgsql security definer set search_path='' as $$
+declare
+  setting public.event_radar_alert_settings;
+  dest public.push_tokens;
+  v public.event_radar_release_versions;
+  notice public.event_radar_notices;
+  today date := (now() at time zone 'Asia/Seoul')::date;
+  local_hour integer := extract(hour from now() at time zone 'Asia/Seoul');
+begin
+  perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(p_owner::text,719));
+  update public.event_radar_notices set status='unknown',failure_code='worker_interrupted'
+    where user_id=p_owner and status='requested' and attempt_at<now()-interval '5 minutes';
+  if exists(select 1 from public.account_deletion_requests
+      where user_id=p_owner and status in ('pending','processing','failed')) then return null; end if;
+  select * into dest from public.push_tokens where id=p_token and user_id=p_owner and platform='android' and provider='fcm' and enabled for update;
+  if not found then return null; end if;
+  select * into notice from public.event_radar_notices where user_id=p_owner and token_id=p_token and status='retry_pending'
+    and replay=(p_replay_event is not null) and (p_replay_event is null or event_id=p_replay_event) and retry_at<=now()
+    and exists(select 1 from public.event_radar_inbox b join public.event_radar_eligible q on q.user_id=b.user_id and q.asset_id=b.asset_id and (q.event_id,q.version)=(b.event_id,b.version)
+      where (b.user_id,b.event_id,b.version,b.replay)=(public.event_radar_notices.user_id,public.event_radar_notices.event_id,public.event_radar_notices.version,public.event_radar_notices.replay)
+      and q.device_market=any(dest.markets) and q.changed_at<=b.delivered_at)
+    order by retry_at,id limit 1 for update;
+  if found then
+    update public.event_radar_notices set status='requested',attempt_at=now(),attempts=attempts+1 where id=notice.id returning * into notice;
+    select * into strict v from public.event_radar_release_versions where event_id=notice.event_id and version=notice.version;
+    return jsonb_build_object('id',notice.id,'bindingTime',floor(extract(epoch from dest.last_registered_at)*1000)::bigint,'attempts',notice.attempts,'receipt',notice.receipt_secret,'event',v.event_id,'asset',(select b.asset_id from public.event_radar_inbox b where (b.user_id,b.event_id,b.version,b.replay)=(notice.user_id,notice.event_id,notice.version,notice.replay)),'tag',v.tag,'published',v.published_at,'kind',v.facts->>'kind','source',(select source_id from public.event_radar_releases where id=v.event_id),'change',v.change_kind);
+  end if;
+  if p_replay_event is not null then perform public.deliver_event_radar_inbox(array(select id from public.event_radar_source_catalog where enabled),p_owner,p_replay_event); end if;
+  select r.* into v from public.event_radar_inbox b join public.event_radar_release_versions r on (r.event_id,r.version)=(b.event_id,b.version)
+    where b.user_id=p_owner and b.push_eligible and b.replay=(p_replay_event is not null) and (p_replay_event is null or b.event_id=p_replay_event) and b.delivered_at>=now()-interval '1 hour'
+    and exists(select 1 from public.event_radar_eligible q where q.user_id=b.user_id and q.event_id=b.event_id and q.version=b.version and q.asset_id=b.asset_id and q.changed_at<=b.delivered_at and q.device_market=any(dest.markets))
+    and not exists(select 1 from public.event_radar_notices n where n.user_id=b.user_id and n.event_id=b.event_id and n.version=b.version and n.replay=b.replay)
+    order by (r.facts->>'importance'='high') desc,b.delivered_at desc limit 1;
+  if not found then return null; end if;
+  insert into public.event_radar_notices(user_id,event_id,version,token_id,replay) values(p_owner,v.event_id,v.version,p_token,p_replay_event is not null)
+    returning * into notice;
+  return jsonb_build_object('id',notice.id,'bindingTime',floor(extract(epoch from dest.last_registered_at)*1000)::bigint,'attempts',notice.attempts,'receipt',notice.receipt_secret,'event',v.event_id,'asset',(select b.asset_id from public.event_radar_inbox b where (b.user_id,b.event_id,b.version,b.replay)=(notice.user_id,notice.event_id,notice.version,notice.replay)),'tag',v.tag,'published',v.published_at,'kind',v.facts->>'kind','source',(select source_id from public.event_radar_releases where id=v.event_id),
+    'change',v.change_kind);
+end $$;
+
+create or replace function public.prepare_event_radar_send(p_id uuid,p_owner uuid,p_token uuid)
+returns text language plpgsql security definer set search_path='' as $$
+declare
+  active_token text;
+  registration timestamptz;
+  hour_now integer := extract(hour from now() at time zone 'Asia/Seoul');
+begin
+  select t.token,t.last_registered_at into active_token,registration from public.event_radar_notices n
+  join public.push_tokens t on t.id=n.token_id and t.user_id=n.user_id
+  join public.event_radar_release_versions v on v.event_id=n.event_id and v.version=n.version
+  join public.event_radar_releases e on e.id=n.event_id
+  join public.event_radar_inbox b on (b.user_id,b.event_id,b.version,b.replay)=(n.user_id,n.event_id,n.version,n.replay) and b.push_eligible
+  where n.id=p_id and n.user_id=p_owner and n.token_id=p_token and n.status='requested'
+    and n.attempt_at>=now()-interval '2 minutes' and t.enabled and t.platform='android' and t.provider='fcm'
+    and exists(select 1 from public.event_radar_eligible q where q.user_id=n.user_id and q.event_id=n.event_id and q.version=n.version and q.asset_id=b.asset_id and q.changed_at<=n.claimed_at and q.device_market=any(t.markets) and
+      (n.replay or q.effective_at between now()-interval '1 hour' and now()))
+  for update of n,t;
+  if found then update public.event_radar_notices set requested_at=coalesce(requested_at,now()),
+    prepared_token_hash=pg_catalog.sha256(convert_to(active_token,'UTF8')),prepared_registration_at=registration where id=p_id; end if;
+  return active_token;
+end $$;
+
+create or replace function public.event_radar_dispatch_targets(p_sources text[],p_limit integer)
+returns table(owner_id uuid,device_id uuid) language sql stable security definer set search_path='' as $$
+ with candidates as (
+   select b.user_id,b.delivered_at,coalesce(n.token_id,fresh.id) device from public.event_radar_inbox b
+   join public.event_radar_releases e on e.id=b.event_id and e.source_id=any(p_sources)
+   join public.event_radar_eligible q on (q.user_id,q.event_id,q.version)=(b.user_id,b.event_id,b.version) and q.asset_id=b.asset_id and q.changed_at<=b.delivered_at
+   left join public.event_radar_notices n on (n.user_id,n.event_id,n.version)=(b.user_id,b.event_id,b.version) and not n.replay
+   left join lateral(select t.id from public.push_tokens t where t.user_id=b.user_id and t.enabled and t.platform='android' and t.provider='fcm' and q.device_market=any(t.markets)
+     and (n.id is null or t.id=n.token_id) order by t.last_registered_at desc,t.id limit 1) fresh on true
+   where b.push_eligible and fresh.id is not null and not b.replay and b.delivered_at>=now()-interval '1 hour'
+   and q.effective_at between now()-interval '1 hour' and now()
+   and (n.id is null or n.status='retry_pending' and n.retry_at<=now())
+ ) select user_id,device from candidates group by user_id,device order by min(delivered_at),user_id limit greatest(1,least(p_limit,50))
+$$;
+
+notify pgrst,'reload schema';
+
+-- Resolve periodic amendments only within one SEC issuer, registration file, form and period.
+create index event_periodic_source_reports on public.event_radar_observations(source_id,(facts->>'periodOriginal'),external_id)
+ where facts ? 'periodOriginal';
+create index event_periodic_original_candidates on public.event_radar_observations(source_id,(facts->>'fileNumber'),(facts->>'reportPeriod'),(facts->>'form'))
+ where facts ? 'fileNumber';
+create function public.event_filing_series(p_source text,p_accessions text[])
+returns table(original text,period text,accession text,form text,posted timestamptz,detected timestamptz,url text)
+language sql stable security invoker set search_path='' as $$
+ with requested as (
+  select distinct o.facts->>'periodOriginal' root from public.event_radar_observations o
+  join public.event_radar_source_catalog c on c.id=o.source_id and c.enabled
+  join public.event_radar_assets a on a.id=c.assets[1] and a.enabled and a.market_scope='stocks' and c.id='filings_'||a.id
+  where o.source_id=p_source and o.external_id=any(p_accessions[1:60]) and o.facts ? 'periodOriginal'
+   and o.facts->>'cik'=c.issuer_cik and o.subject='sec:'||c.issuer_cik
+ ), roots as (
+  select distinct on(o.external_id) o.external_id root,o.facts->>'form' base,o.facts->>'reportPeriod' period,o.facts->>'fileNumber' file,o.source_at first_at
+  from requested g join public.event_radar_observations o on o.source_id=p_source and o.external_id=g.root
+  where o.facts->>'periodOriginal'=o.external_id and o.facts->>'form' in ('10-K','10-Q','20-F','40-F') and
+   o.facts->>'fileNumber' ~ '^[0-9]{3}-[0-9]{4,8}$' and o.facts->>'reportPeriod' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+   and not exists(select 1 from public.event_radar_observations other where other.source_id=o.source_id and other.external_id<>o.external_id
+    and other.facts ? 'fileNumber' and other.facts->>'fileNumber'=o.facts->>'fileNumber' and other.facts->>'reportPeriod'=o.facts->>'reportPeriod' and other.facts->>'form'=o.facts->>'form')
+  order by o.external_id,o.observed_at desc
+ ), members as (
+  select distinct on(o.external_id) g.root,g.period,o.external_id,o.facts->>'form' form,o.source_at,e.first_seen_at,o.url
+  from roots g join public.event_radar_observations o on o.source_id=p_source and o.facts ? 'periodOriginal' and o.facts->>'periodOriginal'=g.root
+  join public.event_radar_releases e on (e.source_id,e.external_id)=(o.source_id,o.external_id)
+  where o.facts->>'fileNumber'=g.file and o.facts->>'reportPeriod'=g.period and
+   (o.external_id=g.root and o.facts->>'form'=g.base or o.source_at>g.first_at and o.facts->>'form'=g.base||'/A')
+  order by o.external_id,o.observed_at desc
+ ) select m.* from members m where exists(select 1 from members amendment where amendment.root=m.root and amendment.external_id<>m.root)
+ order by m.root,m.source_at,m.external_id
+$$;
+revoke all on function public.event_filing_series(text,text[]) from public,anon,authenticated;
+grant execute on function public.event_filing_series(text,text[]) to service_role;
+notify pgrst,'reload schema';
+
+-- Verified Table I common-share purchases and sales. Separate opt-in from corporate filings.
+insert into public.event_radar_source_catalog(id,assets,family,interval_minutes,issuer_cik)
+select 'ownership_'||a.id,array[a.id],'reference',15,c.issuer_cik
+from public.event_radar_assets a join public.event_radar_source_catalog c on c.id='filings_'||a.id
+where a.market_scope='stocks' and a.id in ('msft','aapl','nvda','amd','tsla','intc','qcom','avgo');
+
+create function public.validate_event_ownership() returns trigger language plpgsql set search_path='' as $$
+declare cik text; base text; f jsonb:=new.facts; t jsonb;
+begin
+ select issuer_cik into strict cik from public.event_radar_source_catalog where id=new.source_id and enabled;
+ base:='https://www.sec.gov/Archives/edgar/data/'||cik::bigint||'/'||replace(new.external_id,'-','')||'/';
+ if (new.subject='sec:'||cik and f->>'cik'=cik and f->>'accession'=new.external_id and new.external_id~'^[0-9]{10}-[0-9]{2}-[0-9]{6}$'
+   and f->>'form' in ('4','4/A') and starts_with(new.url,base) and substr(new.url,length(base)+1)~'^(xslF345X[0-9]{2}/)?[A-Za-z0-9_-][A-Za-z0-9_.-]*\.xml$'
+   and new.source_at<=new.observed_at and jsonb_typeof(f->'transactions')='array' and jsonb_array_length(f->'transactions')>0
+   and jsonb_typeof(f->'planned')='boolean' and f->'items'='[]'::jsonb
+   and f-array['accession','cik','form','items','transactions','planned']='{}'::jsonb) is not true then raise exception 'invalid_ownership_evidence'; end if;
+ for t in select value from jsonb_array_elements(f->'transactions') loop
+   if (t-array['code','date','shares']='{}'::jsonb and t->>'code' in ('P','S') and t->>'date'~'^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+     and (t->>'date')::date<=(new.source_at at time zone 'UTC')::date and jsonb_typeof(t->'shares')='string'
+     and t->>'shares'~'^[0-9]{1,22}(\.[0-9]{1,8})?$' and (t->>'shares')::numeric>0) is not true then raise exception 'invalid_ownership_trade'; end if;
+ end loop;
+ return new;
+end $$;
+create trigger event_ownership_evidence before insert or update on public.event_radar_observations
+ for each row when (left(new.source_id,10)='ownership_') execute function public.validate_event_ownership();
+revoke all on function public.validate_event_ownership() from public,anon,authenticated;
+
+create or replace function public.record_filing_event(observation public.event_radar_observations, live boolean)
+returns void language plpgsql security invoker set search_path='' as $$
+declare asset text; eid uuid; f jsonb:=observation.facts; importance text;
+begin
+ select a.id into asset from public.event_radar_assets a join public.event_radar_source_catalog c on c.id in ('filings_'||a.id,'ownership_'||a.id) and c.enabled
+ where a.market_scope='stocks' and a.enabled and c.id=observation.source_id and c.issuer_cik=f->>'cik'
+   and f->>'accession'=observation.external_id and observation.subject='sec:'||c.issuer_cik;
+ if not found then return; end if;
+ insert into public.event_radar_releases(source_id,external_id,asset_id,first_seen_at)
+ values(observation.source_id,observation.external_id,asset,observation.observed_at)
+ on conflict(source_id,external_id) do nothing returning id into eid;
+ if eid is null then return; end if;
+ importance:=case when f->>'form' in ('8-K','8-K/A') and (f->'items') ?| array['1.03','3.01','4.02'] then 'high' else 'normal' end;
+ insert into public.event_radar_release_versions(event_id,version,tag,source_url,published_at,source_updated_at,detected_at,change_kind,live_observation,facts,source_event_at)
+ values(eid,1,f->>'form',observation.url,observation.source_at,observation.source_at,observation.observed_at,'first',live,
+   jsonb_build_object('kind','filing','importance',importance,'disclosure',jsonb_build_object('issuer',upper(asset),'form',f->>'form','accession',observation.external_id,'items',f->'items')),observation.source_at);
+end $$;
+
+create trigger event_stock_ownership after insert on public.event_radar_observations for each row
+ when (left(new.source_id,10)='ownership_') execute function public.index_verified_filing();
+
+alter table public.event_radar_alert_settings add column filing_ownership boolean not null default false;
+create function public.set_event_stock_preferences(p_owner uuid,p_asset text,p_reports boolean,p_current boolean,p_amendments boolean,p_minimum text,p_quiet_from integer,p_quiet_to integer,p_revision integer,p_ownership boolean)
+returns text language plpgsql security definer set search_path='' as $$
+declare result text;
+begin
+ if p_ownership and (not public.event_user_has_stock_access(p_owner) or not exists(select 1 from public.event_radar_source_catalog where id='ownership_'||p_asset and enabled)) then return 'forbidden'; end if;
+ result:=public.set_event_filing_preferences(p_owner,p_asset,p_reports,p_current,p_amendments,p_minimum,p_quiet_from,p_quiet_to,p_revision);
+ if result='ok' and p_ownership is not null then
+   update public.event_radar_alert_settings set filing_ownership=p_ownership where user_id=p_owner and asset_id=p_asset;
+ end if;
+ return result;
+end $$;
+revoke all on function public.set_event_stock_preferences(uuid,text,boolean,boolean,boolean,text,integer,integer,integer,boolean) from public,anon,authenticated;
+grant execute on function public.set_event_stock_preferences(uuid,text,boolean,boolean,boolean,text,integer,integer,integer,boolean) to service_role;
+
+create or replace view public.event_radar_eligible with (security_invoker=true) as
+ select q.*,'crypto'::text as device_market,'crypto'::text as budget_market from public.event_radar_coin_eligible q
+ union all
+ select s.user_id,s.asset_id,s.changed_at,e.source_id,r.event_id,r.version,r.tag,r.facts,r.change_kind,r.published_at,r.live_observation,r.published_at,
+   'stocks'::text,'global'::text
+ from public.event_radar_alert_settings s join public.event_radar_assets a on a.id=s.asset_id and a.enabled and a.market_scope='stocks'
+ join public.event_radar_releases e on e.asset_id=a.id and e.source_id in ('filings_'||a.id,'ownership_'||a.id)
+ join public.event_radar_source_catalog c on c.id=e.source_id and c.enabled
+ join public.event_radar_release_versions r on r.event_id=e.id and r.version=1 and r.facts->>'kind'='filing'
+ where (case when e.source_id='ownership_'||a.id then s.filing_ownership when right(r.tag,2)='/A' then s.filing_amendments when r.tag in ('8-K','6-K') then s.filing_current else s.filing_reports end)
+   and (s.minimum='normal' or r.facts->>'importance'='high')
+   and (s.quiet_from is null or (s.quiet_from<s.quiet_to and extract(hour from now() at time zone 'Asia/Seoul') not between s.quiet_from and s.quiet_to-1)
+     or (s.quiet_from>s.quiet_to and extract(hour from now() at time zone 'Asia/Seoul') between s.quiet_to and s.quiet_from-1))
+   and not exists(select 1 from public.account_deletion_requests d where d.user_id=s.user_id and d.status in ('pending','processing','failed'))
+   and public.event_user_has_stock_access(s.user_id);
+
+create or replace function public.claim_event_radar_source(p_source text)
+returns jsonb language plpgsql security invoker set search_path = '' as $$
+declare
+  claimed public.event_radar_source_state;
+begin
+  if not exists(select 1 from public.event_radar_source_catalog where id=p_source and enabled) then raise exception 'unknown source'; end if;
+  if exists(select 1 from public.event_radar_source_state paused
+    where paused.error_code in ('http_403','http_429') and paused.next_attempt_at>now()
+    and ((left(p_source,8)='filings_' or left(p_source,9)='earnings_' or left(p_source,10)='ownership_' or p_source='sec_nvda')
+      and (left(paused.id,8)='filings_' or left(paused.id,9)='earnings_' or left(paused.id,10)='ownership_' or paused.id='sec_nvda')
+    or (p_source like 'project!_%' escape '!' or p_source in ('bitcoin_core','geth_releases','geth_security','geth_citations'))
+      and (paused.id like 'project!_%' escape '!' or paused.id in ('bitcoin_core','geth_releases','geth_security','geth_citations'))))
+    then return null; end if;
+  insert into public.event_radar_source_state as s (id,last_attempt,ok,lease_id,lease_until)
+    values (p_source,now(),false,gen_random_uuid(),now()+interval '2 minutes')
+  on conflict(id) do update set last_attempt=now(),lease_id=gen_random_uuid(),lease_until=now()+interval '2 minutes'
+    where (s.lease_until is null or s.lease_until <= now()) and (s.next_attempt_at is null or s.next_attempt_at <= now())
+  returning * into claimed;
+  if claimed.id is null then return null; end if;
+  return jsonb_build_object('lease',claimed.lease_id,'lastSuccess',claimed.last_success,'page',claimed.cursor_page,'etag',claimed.page_etag,'coveredUntil',claimed.covered_until,'hashes',case when p_source='bitcoin_chain' then (select coalesce(jsonb_agg(sample.hash),'[]'::jsonb) from (
+     select candidates.hash from (select o.facts->>'hash' as hash,max(o.source_at) as latest from public.event_radar_observations o where o.source_id='midgard_actions' group by 1 order by latest desc limit 12) candidates
+     left join lateral(select obs.facts,obs.observed_at from public.event_radar_observations obs where obs.source_id='bitcoin_chain' and obs.external_id=candidates.hash order by obs.observed_at desc limit 1) prev on true
+     where prev.observed_at is null or (prev.facts->>'confirmations')::bigint<6 or (prev.facts->>'status'='not_found' and (prev.facts->>'retryAfter')::timestamptz<=now()) order by prev.observed_at nulls first,candidates.latest desc limit 2) sample) end);
+end
+$$;
+
+create or replace function public.schedule_event_equity_weeks(p_sources text[],p_venue text)
+returns int language plpgsql security invoker set search_path='' as $$
+declare added int;
+begin
+ if p_venue not in ('alpaca_iex','alpaca_sip') or p_venue is null then raise exception 'invalid_equity_venue'; end if;
+ insert into public.event_spot_weeks(venue,asset,quote,week_start)
+ select distinct p_venue,a.id,'USD',w from public.event_radar_observations o
+ join public.event_radar_source_catalog c on c.id=o.source_id and c.enabled and c.id=any(p_sources)
+ join public.event_radar_assets a on a.id=any(c.assets) and a.enabled and a.market_scope='stocks'
+ cross join lateral generate_series(date_bin(interval '7 days',o.source_at-interval '1 hour',timestamptz '2000-01-03 00:00Z'),
+   date_bin(interval '7 days',date_bin(interval '1 hour',o.source_at,timestamptz '2000-01-03 00:00Z')+interval '168 hours'-interval '1 second',timestamptz '2000-01-03 00:00Z'),interval '168 hours') w
+ where (o.source_id='filings_'||a.id or o.source_id='earnings_'||a.id or o.source_id='ownership_'||a.id) and o.subject='sec:'||c.issuer_cik and o.source_at<=now()
+ on conflict do nothing;
+ get diagnostics added=row_count;
+ return added;
+end $$;
+revoke all on function public.schedule_event_equity_weeks(text[],text) from public,anon,authenticated;
+grant execute on function public.schedule_event_equity_weeks(text[],text) to service_role;
+notify pgrst,'reload schema';
+
+-- Preserve an exchange-local identity even when a stock, or a token elsewhere, uses the same ticker.
+create table public.event_upbit_directory (
+ symbol text primary key check(symbol~'^[A-Z0-9]{1,12}$'),asset_id text not null unique references public.event_radar_assets,
+ name text not null,alias text not null,quotes text[] not null,listed boolean not null,conflict boolean not null default false,
+ first_seen timestamptz not null,last_seen timestamptz not null
+);
+alter table public.event_upbit_directory enable row level security;
+revoke all on public.event_upbit_directory from public,anon,authenticated;
+grant select,insert,update on public.event_upbit_directory to service_role;
+grant insert(id,enabled,market_scope) on public.event_radar_assets to service_role;
+insert into public.event_radar_source_catalog(id,assets,family,interval_minutes) values('upbit_directory','{}','directory',60);
+
+create function public.read_upbit_notice_directory() returns jsonb language sql stable security invoker set search_path='' as $$
+ select coalesce(jsonb_agg(jsonb_build_object('symbol',d.symbol,'name',d.name,'alias',d.alias,'asset_id',d.asset_id,'quotes',d.quotes,'listed',d.listed,'conflict',d.conflict) order by d.asset_id),'[]'::jsonb)
+ from public.event_upbit_directory d join public.event_radar_assets a on a.id=d.asset_id and a.enabled
+$$;
+revoke all on function public.read_upbit_notice_directory() from public,anon,authenticated;
+grant execute on function public.read_upbit_notice_directory() to service_role;
+
+alter function public.finish_event_radar_source(text,uuid,jsonb) rename to finish_event_radar_before_directory;
+create function public.finish_event_radar_source(p_source text,p_lease uuid,p_result jsonb)
+returns boolean language plpgsql security invoker set search_path='' as $$
+declare saved boolean; r jsonb; sym text; target_id text; old_ids text[]; seen timestamptz; markets text[];
+begin
+ saved:=public.finish_event_radar_before_directory(p_source,p_lease,p_result);
+ if not saved or p_source<>'upbit_directory' or p_result ? 'error' or (p_result->>'directoryComplete')::boolean is not true then return saved; end if;
+ seen:=(p_result->>'observed')::timestamptz;
+ if seen is null or seen>clock_timestamp()+interval '5 minutes' or jsonb_array_length(p_result->'items') not between 1 and 5000 then raise exception 'invalid_upbit_snapshot'; end if;
+ select assets into strict old_ids from public.event_radar_source_catalog where id='upbit_notices' for update;
+ for r in select value from jsonb_array_elements(p_result->'items') loop
+   sym:=r->>'symbol';
+   select array_agg(distinct q order by q) into markets from jsonb_array_elements_text(r->'quotes') q;
+   if (sym~'^[A-Z0-9]{1,12}$' and length(r->>'name') between 1 and 120 and length(r->>'alias') between 1 and 120
+     and not ((r->>'name')||(r->>'alias') ~ '[<>[:cntrl:]]') and cardinality(markets)>0
+     and markets<@array['BTC','KRW','USDT']) is not true then raise exception 'invalid_upbit_market'; end if;
+   target_id:=case when lower(sym)=any(old_ids) then lower(sym) else 'upbit-'||lower(sym) end;
+   insert into public.event_radar_assets(id,enabled,market_scope) values(target_id,true,'crypto') on conflict do nothing;
+   insert into public.event_upbit_directory as d(symbol,asset_id,name,alias,quotes,listed,first_seen,last_seen)
+     values(sym,target_id,r->>'name',r->>'alias',markets,true,seen,seen)
+     on conflict(symbol) do update set last_seen=excluded.last_seen,listed=true,
+       conflict=d.conflict or (d.name,d.alias) is distinct from (excluded.name,excluded.alias),
+       quotes=case when (d.name,d.alias)=(excluded.name,excluded.alias) then excluded.quotes else d.quotes end;
+ end loop;
+ update public.event_upbit_directory set listed=false where listed and last_seen<seen;
+ update public.event_radar_source_catalog set assets=array(select distinct x from unnest(old_ids||array(select d.asset_id from public.event_upbit_directory d where not d.conflict)) x order by x) where id='upbit_notices';
+ return true;
+end $$;
+revoke all on function public.finish_event_radar_source(text,uuid,jsonb) from public,anon,authenticated;
+grant execute on function public.finish_event_radar_source(text,uuid,jsonb) to service_role;
+
+create or replace view public.event_radar_eligible with (security_invoker=true) as
+ select q.*,'crypto'::text as device_market,'crypto'::text as budget_market from public.event_radar_coin_eligible q
+ where q.source_id<>'upbit_notices' or not exists(select 1 from public.event_upbit_directory d where d.asset_id=q.asset_id and d.conflict)
+ union all
+ select s.user_id,s.asset_id,s.changed_at,e.source_id,r.event_id,r.version,r.tag,r.facts,r.change_kind,r.published_at,r.live_observation,r.published_at,
+   'stocks'::text,'global'::text
+ from public.event_radar_alert_settings s join public.event_radar_assets a on a.id=s.asset_id and a.enabled and a.market_scope='stocks'
+ join public.event_radar_releases e on e.asset_id=a.id and e.source_id in ('filings_'||a.id,'ownership_'||a.id)
+ join public.event_radar_source_catalog c on c.id=e.source_id and c.enabled
+ join public.event_radar_release_versions r on r.event_id=e.id and r.version=1 and r.facts->>'kind'='filing'
+ where (case when e.source_id='ownership_'||a.id then s.filing_ownership when right(r.tag,2)='/A' then s.filing_amendments when r.tag in ('8-K','6-K') then s.filing_current else s.filing_reports end)
+   and (s.minimum='normal' or r.facts->>'importance'='high')
+   and (s.quiet_from is null or (s.quiet_from<s.quiet_to and extract(hour from now() at time zone 'Asia/Seoul') not between s.quiet_from and s.quiet_to-1)
+     or (s.quiet_from>s.quiet_to and extract(hour from now() at time zone 'Asia/Seoul') between s.quiet_to and s.quiet_from-1))
+   and not exists(select 1 from public.account_deletion_requests d where d.user_id=s.user_id and d.status in ('pending','processing','failed'))
+   and public.event_user_has_stock_access(s.user_id);
+create or replace function public.store_event_radar_listing_fact(p_source text,p_item jsonb,p_seen timestamptz)
+returns text language plpgsql security invoker set search_path='' as $$
+declare
+ f jsonb:=p_item->'facts'; ext text:=p_item->>'externalId'; link text:=p_item->>'url'; stage text:=f->>'status';
+ posted timestamptz:=(p_item->>'published')::timestamptz; updated timestamptz:=(p_item->>'updated')::timestamptz;
+ ids text[]; eid uuid; prev public.event_radar_release_versions; queued public.event_bithumb_review; change text;
+begin
+ if p_source not in ('bithumb_notices','upbit_notices','binance_notices') then return public.store_event_radar_prior_fact(p_source,p_item,p_seen); end if;
+ if ((case p_source
+   when 'bithumb_notices' then ext~'^[1-9][0-9]{0,11}$' and link='https://feed.bithumb.com/notice/'||ext
+   when 'upbit_notices' then ext~'^([a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}|[1-9][0-9]{0,11})$' and link='https://www.upbit.com/service_center/notice?id='||ext||'&view=share'
+   when 'binance_notices' then ext~'^[a-f0-9]{32}$' and link='https://www.binance.com/en/support/announcement/detail/'||ext end) and f->>'kind'='factor' and f->>'factor'='exchange_notice'
+  and length(f->>'title') between 1 and 300 and length(f::text)<3000 and f->>'importance' in ('normal','high')
+  and jsonb_typeof(p_item->'assets')='array' and p_seen is not null and posted<=updated and updated<=p_seen+interval '5 minutes'
+  and (f->>'noticeModifiedAt')::timestamptz<=updated and stage in ('spot_listing','spot_pair_removal','review','unrelated','notice_revision','krw_listing','delisting_notice','warning','warning_extended','warning_lifted',
+   'wallet_resumption_notice','deposit_resumption_notice','withdrawal_resumption_notice','wallet_pause_notice','deposit_pause_notice','withdrawal_pause_notice')) is not true
+ then raise exception 'invalid_bithumb_notice'; end if;
+ perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(ext,3331));
+ select * into queued from public.event_bithumb_review where external_id=ext and source_id=p_source;
+ select id into eid from public.event_radar_releases where source_id=p_source and external_id=ext for update;
+ select * into prev from public.event_radar_release_versions where event_id=eid order by version desc limit 1;
+ if updated<greatest(queued.source_updated_at,prev.source_updated_at) then return 'unchanged'; end if;
+ if stage in ('review','unrelated') then
+   if stage='review' or eid is not null then
+     insert into public.event_bithumb_review values(ext,f->>'title',posted,updated,p_seen,p_source)
+     on conflict(source_id,external_id) do update set title=excluded.title,source_updated_at=excluded.source_updated_at;
+   elsif queued.external_id is not null then delete from public.event_bithumb_review where external_id=ext and source_id=p_source; end if;
+   if eid is null then return 'unchanged'; end if;
+   ids:=array(select asset_id from public.event_radar_links where event_id=eid order by asset_id);
+   f:=f||jsonb_build_object('status','review','importance','normal','noticeAssets',ids);
+ else
+   ids:=array(select distinct a from jsonb_array_elements_text(p_item->'assets') a order by a);
+   if p_source='upbit_notices' and exists(select 1 from public.event_upbit_directory d where d.asset_id=any(ids) and d.conflict)
+    or cardinality(ids) not between 1 and 12 or f->'noticeAssets' is distinct from to_jsonb(ids)
+    or not exists(select 1 from public.event_radar_source_catalog c where c.id=p_source and c.enabled and ids<@c.assets)
+    or exists(select 1 from unnest(ids) a where not exists(select 1 from public.event_radar_assets s where s.id=a and s.enabled))
+    then raise exception 'unverified_bithumb_asset'; end if;
+ end if;
+ if p_source<>'bithumb_notices' and stage not in ('review','unrelated') then
+   if stage not in ('spot_listing','spot_pair_removal','delisting_notice') or
+      jsonb_typeof(f->'chartQuotes') is distinct from 'object' or jsonb_typeof(f->'noticeMarkets') is distinct from 'object' or
+      exists(select 1 from unnest(ids) a where jsonb_typeof(f->'noticeMarkets'->a) is distinct from 'array'
+        or (stage<>'delisting_notice' or (f->'chartQuotes') ? a) and not coalesce((f->'chartQuotes'->>a)~'^[A-Z0-9]{1,12}$',false)
+        or stage<>'delisting_notice' and not ((f->'noticeMarkets'->a) ? (f->'chartQuotes'->>a))) then raise exception 'invalid_notice_markets'; end if;
+ end if;
+ if prev.version is not null and f=prev.facts then return 'unchanged'; end if;
+ if prev.version is not null and p_source<>'binance_notices' and updated=prev.source_updated_at and f->>'status'<>'review' and prev.facts->>'status'<>'review' then return 'conflict'; end if;
+ if stage not in ('review','unrelated') then delete from public.event_bithumb_review where external_id=ext and source_id=p_source; end if;
+ if eid is null then
+   insert into public.event_radar_releases(source_id,external_id,asset_id,first_seen_at)
+    values(p_source,ext,ids[1],coalesce(queued.first_seen_at,p_seen)) returning id into eid;
+ else
+   update public.event_radar_releases set asset_id=ids[1] where id=eid;
+ end if;
+ change:=case when prev.version is null then 'first' when f->'noticeAssets' is distinct from prev.facts->'noticeAssets'
+   or stage='notice_revision' and f->>'title'<>prev.facts->>'title' then 'correction'
+   when f->'noticeMarkets' is distinct from prev.facts->'noticeMarkets' or f->'terms' is distinct from prev.facts->'terms' then 'update'
+   when f->>'status'<>prev.facts->>'status' then 'update' else 'metadata' end;
+ insert into public.event_radar_release_versions(event_id,version,tag,source_url,published_at,source_updated_at,detected_at,change_kind,live_observation,facts,source_event_at)
+ values(eid,coalesce(prev.version,0)+1,(case p_source when 'upbit_notices' then '업비트' when 'binance_notices' then '바이낸스' else '빗썸' end)||' 공지 '||ext,link,coalesce(prev.published_at,queued.published_at,posted),updated,p_seen,change,
+  coalesce((p_item->>'live')::boolean,false) and (p_source<>'binance_notices' or prev.version is null or updated>prev.source_updated_at) and stage not in ('review','unrelated') and queued.external_id is null, f,updated);
+ delete from public.event_radar_links where event_id=eid and not(asset_id=any(ids));
+ insert into public.event_radar_links select eid,unnest(ids) on conflict do nothing;
+ return change;
+end $$;
+notify pgrst,'reload schema';
+
+-- Binance asset metadata supplies an exchange ID and creation date. Spot pairs alone do not identify a token.
+create table public.event_binance_directory (
+ symbol text primary key,asset_id text not null unique references public.event_radar_assets,
+ provider_id text not null check(provider_id~'^[1-9][0-9]{0,15}$'),name text not null,created_at timestamptz not null,
+ quotes text[] not null,listed boolean not null,conflict boolean not null default false,first_seen timestamptz not null,last_seen timestamptz not null
+);
+alter table public.event_binance_directory enable row level security;
+revoke all on public.event_binance_directory from public,anon,authenticated;
+grant select,insert,update on public.event_binance_directory to service_role;
+insert into public.event_radar_source_catalog(id,assets,family,interval_minutes) values('binance_directory','{}','directory',60);
+
+create function public.read_binance_notice_directory() returns jsonb language sql stable security invoker set search_path='' as $$
+ select coalesce(jsonb_agg(jsonb_build_object('symbol',d.symbol,'asset_id',d.asset_id,'name',d.name,'created',d.created_at,
+  'quotes',d.quotes,'listed',d.listed,'conflict',d.conflict) order by d.asset_id),'[]'::jsonb)
+ from public.event_binance_directory d join public.event_radar_assets a on a.id=d.asset_id and a.enabled
+$$;
+revoke all on function public.read_binance_notice_directory() from public,anon,authenticated;
+grant execute on function public.read_binance_notice_directory() to service_role;
+
+alter function public.finish_event_radar_source(text,uuid,jsonb) rename to finish_event_radar_before_binance_directory;
+create function public.finish_event_radar_source(p_source text,p_lease uuid,p_result jsonb)
+returns boolean language plpgsql security invoker set search_path='' as $$
+declare saved boolean; r jsonb; sym text; target_id text; existing_ids text[]; markets text[]; seen timestamptz;
+begin
+ saved:=public.finish_event_radar_before_binance_directory(p_source,p_lease,p_result);
+ if not saved or p_source<>'binance_directory' or p_result ? 'error' or (p_result->>'directoryComplete')::boolean is not true then return saved; end if;
+ seen:=(p_result->>'observed')::timestamptz;
+ if seen is null or seen>clock_timestamp()+interval '5 minutes' or jsonb_array_length(p_result->'items') not between 1 and 5000 then raise exception 'invalid_binance_snapshot'; end if;
+ select assets into strict existing_ids from public.event_radar_source_catalog where id='binance_notices' for update;
+ for r in select value from jsonb_array_elements(p_result->'items') loop
+   sym:=r->>'symbol';
+   select array_agg(distinct q order by q) into markets from jsonb_array_elements_text(r->'quotes') q;
+   if (length(sym) between 1 and 15 and sym!~'[[:cntrl:][:space:][:punct:]]' and sym=upper(sym)
+     and r->>'providerId'~'^[1-9][0-9]{0,15}$' and length(r->>'name') between 1 and 120 and (r->>'name')!~'[<>[:cntrl:]]'
+     and (r->>'created')::timestamptz<=seen and jsonb_typeof(r->'listed')='boolean' and cardinality(markets)>0
+     and not exists(select 1 from unnest(markets) q where q!~'^[A-Z0-9]{1,12}$')) is not true then raise exception 'invalid_binance_asset'; end if;
+   target_id:=case when lower(sym)=any(existing_ids) then lower(sym)
+     when sym~'^[A-Z0-9]+$' then 'binance-'||lower(sym) else 'binance-utf8-'||encode(convert_to(sym,'UTF8'),'hex') end;
+   insert into public.event_radar_assets(id,enabled,market_scope) values(target_id,true,'crypto') on conflict do nothing;
+   insert into public.event_binance_directory as d(symbol,asset_id,provider_id,name,created_at,quotes,listed,first_seen,last_seen)
+    values(sym,target_id,r->>'providerId',r->>'name',(r->>'created')::timestamptz,markets,(r->>'listed')::boolean,seen,seen)
+    on conflict(symbol) do update set last_seen=excluded.last_seen,listed=excluded.listed,
+     conflict=d.conflict or (d.provider_id,d.name,d.created_at) is distinct from (excluded.provider_id,excluded.name,excluded.created_at),
+     quotes=case when (d.provider_id,d.name,d.created_at)=(excluded.provider_id,excluded.name,excluded.created_at) then excluded.quotes else d.quotes end;
+ end loop;
+ update public.event_binance_directory set listed=false where listed and last_seen<seen;
+ update public.event_radar_source_catalog set assets=array(select distinct x from unnest(existing_ids||
+   array(select d.asset_id from public.event_binance_directory d where not d.conflict)) x order by x) where id='binance_notices';
+ return true;
+end $$;
+revoke all on function public.finish_event_radar_source(text,uuid,jsonb) from public,anon,authenticated;
+grant execute on function public.finish_event_radar_source(text,uuid,jsonb) to service_role;
+
+alter view public.event_radar_eligible rename to event_radar_before_binance_eligible;
+create view public.event_radar_eligible with (security_invoker=true) as select e.* from public.event_radar_before_binance_eligible e
+ where e.source_id<>'binance_notices' or not exists(select 1 from public.event_binance_directory d where d.asset_id=e.asset_id and d.conflict);
+revoke all on public.event_radar_eligible from public,anon,authenticated;
+grant select on public.event_radar_eligible to service_role;
+
+alter function public.store_event_radar_fact(text,jsonb,timestamptz) rename to store_event_radar_before_binance_directory;
+create function public.store_event_radar_fact(p_source text,p_item jsonb,p_seen timestamptz) returns text language plpgsql security invoker set search_path='' as $$
+begin
+ -- A worker still using its older fixed allowlist cannot retract an event matched by the full directory.
+ if p_source='binance_notices' and not (p_item ? 'relatedListing') and coalesce((p_item->>'directoryVerified')::boolean,false)=false then
+  perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(p_item->>'externalId',3331));
+  if exists(select 1 from public.event_radar_releases e join public.event_radar_links l on l.event_id=e.id
+    where e.source_id=p_source and e.external_id=p_item->>'externalId' and l.asset_id like 'binance-%')
+   then return 'unchanged'; end if;
+ end if;
+ if p_source='binance_notices' and exists(select 1 from jsonb_array_elements_text(p_item->'assets') a
+  join public.event_binance_directory d on d.asset_id=a where d.conflict or (p_item->>'published')::timestamptz<d.created_at and d.asset_id like 'binance-%')
+ then raise exception 'unverified_binance_asset'; end if;
+ if p_source='binance_notices' and p_item->'facts'->>'status' in ('spot_listing','spot_pair_removal','delisting_notice') then
+  if exists(select 1 from jsonb_array_elements_text(p_item->'assets') a
+    join public.event_binance_directory d on d.asset_id=a and a like 'binance-%'
+    where exists(select 1 from jsonb_array_elements_text(p_item->'facts'->'noticeMarkets'->a) q where not(q=any(d.quotes)))
+     or (p_item->'facts'->'chartQuotes') ? a and not((p_item->'facts'->'chartQuotes'->>a)=any(d.quotes)))
+   then raise exception 'unverified_binance_pair'; end if;
+  if p_item->'facts' ? 'noticeProduct' and ((p_item->'facts'->>'noticeProduct'='bstocks'
+     and p_item->'facts'->>'status'='spot_listing' and jsonb_typeof(p_item->'facts'->'effectiveAt')='string'
+     and not exists(select 1 from jsonb_array_elements_text(p_item->'assets') a where not exists(
+       select 1 from public.event_binance_directory d where d.asset_id=a and translate(d.name,'（）','()') like '%(bStocks)'))) is not true)
+   then raise exception 'unverified_binance_product'; end if;
+ end if;
+ return public.store_event_radar_before_binance_directory(p_source,p_item,p_seen);
+end $$;
+revoke all on function public.store_event_radar_fact(text,jsonb,timestamptz) from public,anon,authenticated;
+grant execute on function public.store_event_radar_fact(text,jsonb,timestamptz) to service_role;
+
+-- A single Binance pair-removal notice can cover dozens of supported instruments.
+create or replace function public.store_event_radar_listing_fact(p_source text,p_item jsonb,p_seen timestamptz)
+returns text language plpgsql security invoker set search_path='' as $$
+declare
+ f jsonb:=p_item->'facts'; ext text:=p_item->>'externalId'; link text:=p_item->>'url'; stage text:=f->>'status';
+ posted timestamptz:=(p_item->>'published')::timestamptz; updated timestamptz:=(p_item->>'updated')::timestamptz;
+ ids text[]; eid uuid; prev public.event_radar_release_versions; queued public.event_bithumb_review; change text;
+begin
+ if p_source not in ('bithumb_notices','upbit_notices','binance_notices') then return public.store_event_radar_prior_fact(p_source,p_item,p_seen); end if;
+ if ((case p_source
+   when 'bithumb_notices' then ext~'^[1-9][0-9]{0,11}$' and link='https://feed.bithumb.com/notice/'||ext
+   when 'upbit_notices' then ext~'^([a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}|[1-9][0-9]{0,11})$' and link='https://www.upbit.com/service_center/notice?id='||ext||'&view=share'
+   when 'binance_notices' then ext~'^[a-f0-9]{32}$' and link='https://www.binance.com/en/support/announcement/detail/'||ext end) and f->>'kind'='factor' and f->>'factor'='exchange_notice'
+  and length(f->>'title') between 1 and 300 and length(f::text)<(case when p_source='binance_notices' then 32000 else 3000 end) and f->>'importance' in ('normal','high')
+  and jsonb_typeof(p_item->'assets')='array' and p_seen is not null and posted<=updated and updated<=p_seen+interval '5 minutes'
+  and (f->>'noticeModifiedAt')::timestamptz<=updated and stage in ('spot_listing','spot_pair_removal','review','unrelated','notice_revision','krw_listing','delisting_notice','warning','warning_extended','warning_lifted',
+   'wallet_resumption_notice','deposit_resumption_notice','withdrawal_resumption_notice','wallet_pause_notice','deposit_pause_notice','withdrawal_pause_notice')) is not true
+ then raise exception 'invalid_bithumb_notice'; end if;
+ perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(ext,3331));
+ select * into queued from public.event_bithumb_review where external_id=ext and source_id=p_source;
+ select id into eid from public.event_radar_releases where source_id=p_source and external_id=ext for update;
+ select * into prev from public.event_radar_release_versions where event_id=eid order by version desc limit 1;
+ if updated<greatest(queued.source_updated_at,prev.source_updated_at) then return 'unchanged'; end if;
+ if stage in ('review','unrelated') then
+   if stage='review' or eid is not null then
+     insert into public.event_bithumb_review values(ext,f->>'title',posted,updated,p_seen,p_source)
+     on conflict(source_id,external_id) do update set title=excluded.title,source_updated_at=excluded.source_updated_at;
+   elsif queued.external_id is not null then delete from public.event_bithumb_review where external_id=ext and source_id=p_source; end if;
+   if eid is null then return 'unchanged'; end if;
+   ids:=array(select asset_id from public.event_radar_links where event_id=eid order by asset_id);
+   f:=f||jsonb_build_object('status','review','importance','normal','noticeAssets',ids);
+ else
+   ids:=array(select distinct a from jsonb_array_elements_text(p_item->'assets') a order by a);
+   if p_source='upbit_notices' and exists(select 1 from public.event_upbit_directory d where d.asset_id=any(ids) and d.conflict)
+    or cardinality(ids) not between 1 and (case when p_source='binance_notices' then 128 else 12 end) or f->'noticeAssets' is distinct from to_jsonb(ids)
+    or not exists(select 1 from public.event_radar_source_catalog c where c.id=p_source and c.enabled and ids<@c.assets)
+    or exists(select 1 from unnest(ids) a where not exists(select 1 from public.event_radar_assets s where s.id=a and s.enabled))
+    then raise exception 'unverified_bithumb_asset'; end if;
+ end if;
+ if p_source<>'bithumb_notices' and stage not in ('review','unrelated') then
+   if stage not in ('spot_listing','spot_pair_removal','delisting_notice') or
+      jsonb_typeof(f->'chartQuotes') is distinct from 'object' or jsonb_typeof(f->'noticeMarkets') is distinct from 'object' or
+      exists(select 1 from unnest(ids) a where jsonb_typeof(f->'noticeMarkets'->a) is distinct from 'array'
+        or (stage<>'delisting_notice' or (f->'chartQuotes') ? a) and not coalesce((f->'chartQuotes'->>a)~'^[A-Z0-9]{1,12}$',false)
+        or stage<>'delisting_notice' and not ((f->'noticeMarkets'->a) ? (f->'chartQuotes'->>a))) then raise exception 'invalid_notice_markets'; end if;
+ end if;
+ if prev.version is not null and f=prev.facts then return 'unchanged'; end if;
+ if prev.version is not null and p_source<>'binance_notices' and updated=prev.source_updated_at and f->>'status'<>'review' and prev.facts->>'status'<>'review' then return 'conflict'; end if;
+ if stage not in ('review','unrelated') then delete from public.event_bithumb_review where external_id=ext and source_id=p_source; end if;
+ if eid is null then
+   insert into public.event_radar_releases(source_id,external_id,asset_id,first_seen_at)
+    values(p_source,ext,ids[1],coalesce(queued.first_seen_at,p_seen)) returning id into eid;
+ else
+   update public.event_radar_releases set asset_id=ids[1] where id=eid;
+ end if;
+ change:=case when prev.version is null then 'first' when f->'noticeAssets' is distinct from prev.facts->'noticeAssets'
+   or stage='notice_revision' and f->>'title'<>prev.facts->>'title' then 'correction'
+   when f->'noticeMarkets' is distinct from prev.facts->'noticeMarkets' or f->'terms' is distinct from prev.facts->'terms' then 'update'
+   when f->>'status'<>prev.facts->>'status' then 'update' else 'metadata' end;
+ insert into public.event_radar_release_versions(event_id,version,tag,source_url,published_at,source_updated_at,detected_at,change_kind,live_observation,facts,source_event_at)
+ values(eid,coalesce(prev.version,0)+1,(case p_source when 'upbit_notices' then '업비트' when 'binance_notices' then '바이낸스' else '빗썸' end)||' 공지 '||ext,link,coalesce(prev.published_at,queued.published_at,posted),updated,p_seen,change,
+  coalesce((p_item->>'live')::boolean,false) and (p_source<>'binance_notices' or prev.version is null or updated>prev.source_updated_at) and stage not in ('review','unrelated') and queued.external_id is null, f,updated);
+ delete from public.event_radar_links where event_id=eid and not(asset_id=any(ids));
+ insert into public.event_radar_links select eid,unnest(ids) on conflict do nothing;
+ return change;
+end $$;
+notify pgrst,'reload schema';
+
+-- Official supply documents share one event across accounts and exchange identities.
+create or replace function public.claim_event_radar_source(p_source text)
+returns jsonb language plpgsql security invoker set search_path = '' as $$
+declare
+  claimed public.event_radar_source_state;
+begin
+  if not exists(select 1 from public.event_radar_source_catalog where id=p_source and enabled) then raise exception 'unknown source'; end if;
+  if exists(select 1 from public.event_radar_source_state paused
+    where paused.error_code in ('http_403','http_429') and paused.next_attempt_at>now()
+    and ((left(p_source,8)='filings_' or left(p_source,9)='earnings_' or left(p_source,10)='ownership_' or p_source='sec_nvda')
+      and (left(paused.id,8)='filings_' or left(paused.id,9)='earnings_' or left(paused.id,10)='ownership_' or paused.id='sec_nvda')
+    or (p_source like 'project!_%' escape '!' or p_source in ('bitcoin_core','geth_releases','geth_security','geth_citations','baby_unlocks','tia_unlocks'))
+      and (paused.id like 'project!_%' escape '!' or paused.id in ('bitcoin_core','geth_releases','geth_security','geth_citations','baby_unlocks','tia_unlocks'))))
+    then return null; end if;
+  insert into public.event_radar_source_state as s (id,last_attempt,ok,lease_id,lease_until)
+    values (p_source,now(),false,gen_random_uuid(),now()+interval '2 minutes')
+  on conflict(id) do update set last_attempt=now(),lease_id=gen_random_uuid(),lease_until=now()+interval '2 minutes'
+    where (s.lease_until is null or s.lease_until <= now()) and (s.next_attempt_at is null or s.next_attempt_at <= now())
+  returning * into claimed;
+  if claimed.id is null then return null; end if;
+  return jsonb_build_object('lease',claimed.lease_id,'lastSuccess',claimed.last_success,'page',claimed.cursor_page,'etag',claimed.page_etag,'coveredUntil',claimed.covered_until,'hashes',case when p_source='bitcoin_chain' then (select coalesce(jsonb_agg(sample.hash),'[]'::jsonb) from (
+     select candidates.hash from (select o.facts->>'hash' as hash,max(o.source_at) as latest from public.event_radar_observations o where o.source_id='midgard_actions' group by 1 order by latest desc limit 12) candidates
+     left join lateral(select obs.facts,obs.observed_at from public.event_radar_observations obs where obs.source_id='bitcoin_chain' and obs.external_id=candidates.hash order by obs.observed_at desc limit 1) prev on true
+     where prev.observed_at is null or (prev.facts->>'confirmations')::bigint<6 or (prev.facts->>'status'='not_found' and (prev.facts->>'retryAfter')::timestamptz<=now()) order by prev.observed_at nulls first,candidates.latest desc limit 2) sample) end);
+end
+$$;
+
+insert into public.event_radar_assets(id,enabled,market_scope) values ('op',true,'crypto') on conflict do nothing;
+insert into public.event_radar_source_catalog(id,assets,family,interval_minutes) values
+ ('baby_unlocks','{baby}','event',360),('tia_unlocks','{tia}','event',360),('op_foundation_supply','{op}','event',360);
+
+create function public.refresh_foundation_supply_links() returns void language plpgsql security invoker set search_path='' as $$
+declare r record; ids text[];
+begin
+ for r in select * from (values('baby_unlocks','baby','1485','Babylon'),('tia_unlocks','tia','1227','Celestia'),
+    ('op_foundation_supply','op','965','Optimism')) as m(source,asset,provider,name) loop
+  ids:=array[r.asset]||array(select d.asset_id from public.event_binance_directory d where d.provider_id=r.provider and d.symbol=upper(r.asset)
+    and d.name=r.name and d.asset_id='binance-'||r.asset and not d.conflict and 'USDT'=any(d.quotes));
+  update public.event_radar_source_catalog set assets=ids where id=r.source and assets is distinct from ids;
+  delete from public.event_radar_links l using public.event_radar_releases e where e.id=l.event_id and e.source_id=r.source and not(l.asset_id=any(ids));
+  insert into public.event_radar_links select e.id,a from public.event_radar_releases e cross join unnest(ids) a where e.source_id=r.source on conflict do nothing;
+ end loop;
+end $$;
+revoke all on function public.refresh_foundation_supply_links() from public,anon,authenticated;
+grant execute on function public.refresh_foundation_supply_links() to service_role;
+select public.refresh_foundation_supply_links();
+
+alter function public.store_event_radar_fact(text,jsonb,timestamptz) rename to store_event_radar_before_foundation_supply;
+create function public.store_event_radar_fact(p_source text,p_item jsonb,p_seen timestamptz)
+returns text language plpgsql security invoker set search_path='' as $$
+declare
+ f jsonb:=p_item->'facts'; ext text:=p_item->>'externalId'; link text:=p_item->>'url'; stage text:=f->>'status';
+ asset text; ids text[]; eid uuid; prev public.event_radar_release_versions; clock_at timestamptz:=(p_item->>'updated')::timestamptz; change text;
+begin
+ if p_source not in ('baby_unlocks','tia_unlocks','op_foundation_supply') then return public.store_event_radar_before_foundation_supply(p_source,p_item,p_seen); end if;
+ select assets into strict ids from public.event_radar_source_catalog where id=p_source and enabled;
+ asset:=ids[1];
+ if (f->>'kind'='factor' and f->>'importance'='normal' and length(f::text)<4500 and length(p_item->>'tag') between 1 and 100
+  and p_item->'assets'=jsonb_build_array(asset) and p_seen is not null and clock_at<=p_seen+interval '5 minutes'
+  and clock_at=(p_item->>'published')::timestamptz and exists(select 1 from public.event_radar_assets where id=asset and enabled)
+  and (case when p_source='op_foundation_supply' then
+     link='https://docs.google.com/spreadsheets/d/1qVMhLmmch3s6XSbiBe8hgD4ntMkPIOhc1WrhsYsQc7M/edit' and f->>'factor'='op_supply'
+     and f->'observationOnly'='true'::jsonb and (case stage
+      when 'observed' then f->>'asOfDate'~'^20[0-9]{2}-[0-9]{2}-[0-9]{2}$' and ext='report-'||(f->>'asOfDate')
+       and (f->>'asOfDate')::date<=(p_seen at time zone 'UTC')::date and f->>'amount'~'^(0|[1-9][0-9]{0,11})$'
+       and f->>'committed'~'^(0|[1-9][0-9]{0,11})$' and (f->>'committed')::numeric>=(f->>'amount')::numeric
+      when 'plan' then ext~'^fy-20[0-9]{2}$' and f->>'period'=right(ext,4)||'-04'
+       and f->>'fromMonth'=((right(ext,4)::int-1)::text||'-05') and f->>'amount'~'^(0|[1-9][0-9]{0,11})$'
+      when 'unavailable' then ext~'^fy-20[0-9]{2}$' and not(f ? 'amount')
+      else false end)
+    else f->>'factor'='foundation_unlock' and f->'documentSchedule'='true'::jsonb and stage='plan'
+     and f->>'documentHash'~'^[a-f0-9]{40}$' and (f->>'documentUpdatedAt')::timestamptz=clock_at and (case p_source
+      when 'baby_unlocks' then link='https://docs.babylonlabs.io/guides/overview/babylon_genesis/baby_tokenomics/' and ext='investors-team-advisors'
+       and f->>'fromMonth'~'^20[0-9]{2}-(0[1-9]|1[012])$' and (f->>'parts')::int between 2 and 120
+       and to_char(((f->>'fromMonth')||'-01')::date+make_interval(months=>(f->>'parts')::int-1),'YYYY-MM')=f->>'period'
+       and to_char((f->>'firstDate')::date,'YYYY-MM')=f->>'fromMonth' and f->>'allocation'~'^[1-9][0-9]{0,13}$'
+       and f->'groups'->>'investors'~'^[1-9][0-9]{0,13}$' and f->'groups'->>'team'~'^[1-9][0-9]{0,13}$' and f->'groups'->>'advisors'~'^[1-9][0-9]{0,13}$'
+       and (f->'groups'->>'investors')::numeric+(f->'groups'->>'team')::numeric+(f->'groups'->>'advisors')::numeric=(f->>'allocation')::numeric
+      when 'tia_unlocks' then link='https://docs.celestia.org/learn/TIA/staking-governance-supply/' and ext='rd-ecosystem-continuous'
+       and f->>'genesisSupply'~'^[1-9][0-9]{0,13}$' and (f->>'shareBps')::int between 1 and 10000 and (f->>'remainingBps')::int between 1 and 10000
+       and (f->>'endDate')::date>(f->>'startDate')::date and to_char((f->>'endDate')::date,'YYYY-MM')=f->>'period'
+      else false end) end)) is not true then raise exception 'invalid_foundation_supply'; end if;
+ perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(p_source||':'||ext,8623));
+ select id into eid from public.event_radar_releases where source_id=p_source and external_id=ext for update;
+ if eid is null then
+  if stage='unavailable' then return 'unchanged'; end if;
+  insert into public.event_radar_releases(source_id,external_id,asset_id,first_seen_at) values(p_source,ext,asset,p_seen) returning id into eid;
+ end if;
+ select * into prev from public.event_radar_release_versions where event_id=eid order by version desc limit 1;
+ if prev.version is not null then
+  if clock_at<prev.source_updated_at or (f-'documentHash'-'documentUpdatedAt')=(prev.facts-'documentHash'-'documentUpdatedAt') then return 'unchanged'; end if;
+  if clock_at=prev.source_updated_at then return 'conflict'; end if;
+ end if;
+ change:=case when prev.version is null then 'first' else 'correction' end;
+ insert into public.event_radar_release_versions(event_id,version,tag,source_url,published_at,source_updated_at,detected_at,change_kind,live_observation,facts,source_event_at)
+ values(eid,coalesce(prev.version,0)+1,p_item->>'tag',link,coalesce(prev.published_at,clock_at),clock_at,p_seen,change,
+   coalesce((p_item->>'live')::boolean,false) and (change='correction' or (p_source='op_foundation_supply' and stage='plan'
+     and (f->>'period')>=to_char(p_seen at time zone 'UTC','YYYY-MM') and exists(select 1 from public.event_factor_snapshots snap
+       where snap.source_id=p_source and snap.observed_at between p_seen-interval '8 hours' and p_seen and not(ext=any(snap.external_ids))))),f,p_seen);
+ insert into public.event_radar_links select eid,unnest(ids) on conflict do nothing;
+ return change;
+end $$;
+revoke all on function public.store_event_radar_fact(text,jsonb,timestamptz) from public,anon,authenticated;
+grant execute on function public.store_event_radar_fact(text,jsonb,timestamptz) to service_role;
+
+alter function public.finish_event_radar_source(text,uuid,jsonb) rename to finish_event_radar_before_foundation_supply;
+create function public.finish_event_radar_source(p_source text,p_lease uuid,p_result jsonb)
+returns boolean language plpgsql security invoker set search_path='' as $$
+declare saved boolean; ids text[]; omitted text; seen timestamptz; prior timestamptz;
+begin
+ select last_success into prior from public.event_radar_source_state where id=p_source;
+ saved:=public.finish_event_radar_before_foundation_supply(p_source,p_lease,p_result);
+ if not saved or p_result ? 'error' then return saved; end if;
+ if p_source='binance_directory' and (p_result->>'directoryComplete')::boolean then perform public.refresh_foundation_supply_links(); end if;
+ if p_source in ('baby_unlocks','tia_unlocks','op_foundation_supply') and (p_result->>'snapshotComplete')::boolean then
+  seen:=(p_result->>'observed')::timestamptz;
+  ids:=array(select item->>'externalId' from jsonb_array_elements(p_result->'items') item where item->'facts'->>'status'='plan');
+  if p_source='op_foundation_supply' then
+   for omitted in select unnest(s.external_ids) from public.event_factor_snapshots s where s.source_id=p_source loop
+    if not(omitted=any(ids)) then
+     perform public.store_event_radar_fact(p_source,jsonb_build_object('externalId',omitted,'url','https://docs.google.com/spreadsheets/d/1qVMhLmmch3s6XSbiBe8hgD4ntMkPIOhc1WrhsYsQc7M/edit',
+      'tag','Optimism Foundation','assets',jsonb_build_array('op'),'published',seen,'updated',seen,'live',prior>seen-interval '8 hours',
+      'facts',jsonb_build_object('kind','factor','importance','normal','factor','op_supply','status','unavailable','observationOnly',true)),seen);
+    end if;
+   end loop;
+  end if;
+  insert into public.event_factor_snapshots values(p_source,ids,seen) on conflict(source_id) do update set external_ids=excluded.external_ids,observed_at=excluded.observed_at;
+ end if;
+ return saved;
+end $$;
+revoke all on function public.finish_event_radar_source(text,uuid,jsonb) from public,anon,authenticated;
+grant execute on function public.finish_event_radar_source(text,uuid,jsonb) to service_role;
+
+create or replace function public.set_event_radar_preferences_v3(p_owner uuid,p_asset text,p_releases boolean,p_corrections boolean,p_minimum text,p_quiet_from integer,p_quiet_to integer,p_revision integer,p_security boolean,p_incidents boolean,p_factors boolean)
+returns text language plpgsql security definer set search_path='' as $$
+declare result text;
+begin
+ if p_factors and (p_asset not in ('atom','xrp') and not exists(select 1 from public.event_radar_source_catalog c where c.id in ('baby_unlocks','tia_unlocks','op_foundation_supply') and c.enabled and p_asset=any(c.assets)) or not public.exchange_user_has_coin_pro(p_owner)) then return 'forbidden'; end if;
+ result:=public.set_event_radar_preferences_v2(p_owner,p_asset,p_releases,p_corrections,p_minimum,p_quiet_from,p_quiet_to,p_revision,p_security,p_incidents);
+ if result='ok' then update public.event_radar_alert_settings set factor_alerts=p_factors where user_id=p_owner and asset_id=p_asset; end if;
+ return result;
+end $$;
+
+create or replace view public.event_radar_coin_eligible with (security_invoker=true) as
+ select s.user_id,s.asset_id,s.changed_at,e.source_id,r.event_id,r.version,r.tag,jsonb_set(r.facts,'{importance}',to_jsonb((case when r.facts->>'kind'='incident' and r.facts->'timeline'->-1 ? 'highAssets' and not ((r.facts->'timeline'->-1->'highAssets') ? s.asset_id) then 'normal' else r.facts->>'importance' end)::text)) as facts,r.change_kind,r.published_at,r.live_observation,
+ case when r.change_kind='first' then r.published_at else coalesce(r.source_event_at,r.source_updated_at) end as effective_at
+ from public.event_radar_alert_settings s join public.event_radar_assets a on a.id=s.asset_id and a.enabled
+ join public.event_radar_links l on l.asset_id=s.asset_id join public.event_radar_releases e on e.id=l.event_id
+ join public.event_radar_source_catalog c on c.id=e.source_id and c.enabled
+ join public.event_radar_release_versions r on r.event_id=e.id
+ where (s.minimum='normal' or (case when r.facts->>'kind'='incident' and r.facts->'timeline'->-1 ? 'highAssets' and not ((r.facts->'timeline'->-1->'highAssets') ? s.asset_id) then 'normal' else r.facts->>'importance' end)='high' or r.change_kind in ('update','correction','tag_changed') and exists(select 1 from public.event_radar_inbox prev where prev.user_id=s.user_id and prev.event_id=r.event_id and prev.asset_id=s.asset_id and prev.version<r.version and not prev.replay))
+ and case r.facts->>'kind' when 'release' then (s.releases and r.change_kind='first' or s.corrections and r.change_kind='tag_changed')
+ when 'factor' then (r.facts->>'factor'='exchange_notice' and (case e.source_id when 'upbit_notices' then s.upbit_alerts when 'binance_notices' then s.binance_alerts when 'bithumb_notices' then s.bithumb_alerts else false end) and r.facts->>'status'<>'review' and r.change_kind in ('first','update','correction')) or s.factor_alerts and ((r.facts->>'factor'='escrow' and r.facts->>'status' in ('executed','cancelled')) or r.facts->>'factor'='governance' or e.source_id in ('baby_unlocks','tia_unlocks','op_foundation_supply') and r.facts->>'status' in ('plan','unavailable') and s.asset_id=any(c.assets)) and r.change_kind in ('first','update','correction')
+ when 'advisory' then s.security_advisories and (r.change_kind in ('first','update') or s.corrections and r.change_kind='correction')
+ when 'incident' then s.exchange_incidents and (r.facts->'timeline'->-1->'assets') ? s.asset_id and (r.change_kind in ('first','update') or s.corrections and r.change_kind='correction') else false end
+ and (s.quiet_from is null or (s.quiet_from<s.quiet_to and extract(hour from now() at time zone 'Asia/Seoul') not between s.quiet_from and s.quiet_to-1)
+ or (s.quiet_from>s.quiet_to and extract(hour from now() at time zone 'Asia/Seoul') between s.quiet_to and s.quiet_from-1))
+ and not exists(select 1 from public.event_radar_release_versions n where n.event_id=r.event_id and n.version>r.version and n.change_kind<>'metadata')
+ and not exists(select 1 from public.account_deletion_requests d where d.user_id=s.user_id and d.status in ('pending','processing','failed'))
+ and public.exchange_user_has_coin_pro(s.user_id);
+
+
+
+create or replace function public.event_factor_cards(p_sources text[],p_asset text,p_upcoming boolean,p_limit int)
+returns table(id uuid,source text,asset text,tag text,facts jsonb,original text,observed timestamptz,updated timestamptz,published timestamptz)
+language sql stable security invoker set search_path='' as $$
+ with latest as (
+   select e.id,e.source_id,coalesce(p_asset,e.asset_id) as asset_id,e.external_id,v.*,e.first_seen_at
+   from public.event_radar_releases e join public.event_radar_source_catalog c on c.id=e.source_id and c.enabled and c.id=any(p_sources)
+   join public.event_radar_assets a on a.id=e.asset_id and a.enabled
+   join lateral (select s.* from public.event_radar_release_versions s where s.event_id=e.id order by version desc limit 1) v on true
+   where (p_asset is null or exists(select 1 from public.event_radar_links l where l.event_id=e.id and l.asset_id=p_asset)) and v.facts->>'kind'='factor'
+ ), dated as (
+   select l.*, case when source_id='baby_unlocks' then greatest(date_trunc('month',now() at time zone 'UTC') at time zone 'UTC',((facts->>'fromMonth')||'-01')::date::timestamp at time zone 'UTC') when source_id='tia_unlocks' then (facts->>'endDate')::date::timestamp at time zone 'UTC' when facts ? 'period' then ((facts->>'period')||'-01')::date::timestamp at time zone 'UTC' else (facts->>'effectiveAt')::timestamptz end target from latest l
+ ), ranked as (
+   select d.*,row_number() over(partition by source_id order by case when not p_upcoming and source_id='xrp_escrows' and facts->>'status'='scheduled' then 1 else 0 end,case when p_upcoming then target end asc,
+      case when not p_upcoming then case when version=1 and not coalesce((facts->>'observationOnly')::boolean,false) then published_at else source_updated_at end end desc,case when source_id='bls_macro' then facts->>'period' end desc,id) rank from dated d
+   where not p_upcoming or ((source_id in ('arb_vesting','atom_gov') or exists(select 1 from public.event_factor_snapshots snap where snap.source_id=d.source_id and d.external_id=any(snap.external_ids))) and facts->>'status' in ('plan','scheduled','voting_period','observed') and
+    case when source_id='tia_unlocks' then (facts->>'endDate')::date>=(now() at time zone 'UTC')::date when facts ? 'period' then facts->>'period'>=to_char(now() at time zone 'UTC','YYYY-MM') else target>=now() end)
+ ) select id,source_id,asset_id,tag,facts,source_url,first_seen_at,source_updated_at,published_at from ranked
+ where rank<=greatest(1,least(p_limit,50))
+ order by case when p_upcoming then target end,
+   case when not p_upcoming and source_id='xrp_escrows' and facts->>'status'='scheduled' then 1 else 0 end,
+   case when not p_upcoming then case when version=1 and not coalesce((facts->>'observationOnly')::boolean,false) then published_at else source_updated_at end end desc,
+   case when source_id='bls_macro' then facts->>'period' end desc,id
+$$;
+
+notify pgrst,'reload schema';
+
+-- A marker belongs to a verified asset and an enabled source. Expose the observed time when the original has no time of day.
+create function public.related_event_chart_markers(p_asset text,p_current text,p_sources text[],p_start timestamptz,p_end timestamptz,p_limit integer)
+returns table(id uuid,source text,title text,at_time timestamptz,time_basis text)
+language sql stable security invoker set search_path='' as $$
+ with candidates as (
+  select e.id,e.source_id,v.tag,v.facts,
+   case when v.facts->>'observationOnly'='true' or v.facts->>'dateOnly'='true' then e.first_seen_at
+        else v.published_at end as marker_at,
+   case when v.facts->>'observationOnly'='true' or v.facts->>'dateOnly'='true' then 'detected'
+        when v.facts->>'documentSchedule'='true' then 'document'
+        when v.facts->>'factor'='governance' then 'submitted'
+        when v.facts->>'factor'='escrow' then 'ledger' else 'published' end as basis
+  from public.event_radar_links l
+  join public.event_radar_assets a on a.id=l.asset_id and a.enabled
+  join public.event_radar_releases e on e.id=l.event_id
+  join public.event_radar_source_catalog c on c.id=e.source_id and c.enabled and c.id=any(p_sources)
+  join public.event_radar_release_versions v on v.event_id=e.id and v.version=1
+  join lateral (select n.facts from public.event_radar_release_versions n where n.event_id=e.id order by version desc limit 1) latest on true
+  where l.asset_id=p_asset and p_start<p_end and p_end-p_start<=interval '169 hours'
+    and e.id::text<>p_current and ('sec-'||p_asset||'-'||e.external_id)<>p_current
+    and coalesce(latest.facts->>'status','')<>'review' and coalesce(v.facts->>'status','')<>'review'
+    and (v.facts->>'kind'<>'incident' or (v.facts->'timeline'->0->'assets') ? p_asset)
+    and (v.facts->>'factor' is distinct from 'exchange_notice' or (v.facts->'noticeAssets') ? p_asset)
+    and not exists(select 1 from public.event_binance_directory d where d.asset_id=l.asset_id and d.conflict)
+    and not exists(select 1 from public.event_upbit_directory d where d.asset_id=l.asset_id and d.conflict)
+ ) select id,source_id,left(coalesce(nullif(facts->>'title',''),case
+    when source_id='op_foundation_supply' and facts->>'status'='observed' then 'OP 재단 유통량 보고 · '||(facts->>'asOfDate')
+    when source_id='op_foundation_supply' and facts->>'status'='plan' then 'OP 회계연도 말 유통량 전망 · '||(facts->>'period')
+    when source_id='sui_supply' then 'SUI 유통량 계획 · '||(facts->>'period')
+    when facts->>'kind'='filing' then upper(p_asset)||' · '||tag||' 공시'
+    when facts->>'kind'='incident' then '서비스 상태 공지 · '||tag
+    else tag end),220),marker_at,basis from candidates
+ where marker_at>=p_start and marker_at<=least(p_end,now())
+ order by marker_at,id limit greatest(0,least(coalesce(p_limit,0),24))
+$$;
+revoke all on function public.related_event_chart_markers(text,text,text[],timestamptz,timestamptz,integer) from public,anon,authenticated;
+grant execute on function public.related_event_chart_markers(text,text,text[],timestamptz,timestamptz,integer) to service_role;
+notify pgrst,'reload schema';
+
+-- Keep each original stock's stable asset ID. Newly verified listings have a separate stock namespace.
+with issuers(asset,cik,quarters) as (values
+ ('stock-coin','0001679788',true),
+ ('stock-crcl','0001876042',true),
+ ('stock-hood','0001783879',true),
+ ('stock-mstr','0001050446',true),
+ ('stock-mara','0001507605',true),
+ ('stock-riot','0001167419',true),
+ ('stock-clsk','0000827876',true),
+ ('stock-bmnr','0001829311',false),
+ ('stock-hut','0001964789',false),
+ ('stock-iren','0001878848',false),
+ ('stock-cifr','0001819989',false),
+ ('stock-wulf','0001083301',false),
+ ('stock-glxy','0001859392',false),
+ ('stock-xyz','0001512673',false),
+ ('stock-pypl','0001633917',false),
+ ('stock-sofi','0001818874',false),
+ ('stock-afrm','0001820953',false),
+ ('stock-nu','0001691493',false),
+ ('stock-pltr','0001321655',true),
+ ('stock-app','0001751008',true),
+ ('stock-snow','0001640147',true),
+ ('stock-ddog','0001561550',false),
+ ('stock-net','0001477333',true),
+ ('stock-crwd','0001535527',false),
+ ('stock-panw','0001327567',true),
+ ('stock-ftnt','0001262039',false),
+ ('stock-zs','0001713683',false),
+ ('stock-mdb','0001441816',false),
+ ('stock-team','0001650372',false),
+ ('stock-now','0001373715',false),
+ ('stock-wday','0001327811',false),
+ ('stock-adbe','0000796343',false),
+ ('stock-intu','0000896878',false),
+ ('stock-acn','0001467373',false),
+ ('stock-ibm','0000051143',false),
+ ('stock-csco','0000858877',false),
+ ('stock-dell','0001571996',false),
+ ('stock-hpe','0001645590',false),
+ ('stock-hpq','0000047217',false),
+ ('stock-smci','0001375365',false),
+ ('stock-anet','0001596532',false),
+ ('stock-vrt','0001674101',true),
+ ('stock-crwv','0001769628',false),
+ ('stock-nbis','0001513845',false),
+ ('stock-docn','0001582961',false),
+ ('stock-amat','0000006951',false),
+ ('stock-lrcx','0000707549',false),
+ ('stock-klac','0000319201',false),
+ ('stock-txn','0000097476',false),
+ ('stock-adi','0000006281',false),
+ ('stock-nxpi','0001413447',false),
+ ('stock-mrvl','0001835632',false),
+ ('stock-arm','0001973239',false),
+ ('stock-mchp','0000827054',false),
+ ('stock-mpwr','0001280452',false),
+ ('stock-wdc','0000106040',false),
+ ('stock-sndk','0002023554',true),
+ ('stock-stx','0001137789',true),
+ ('stock-cdns','0000813672',false),
+ ('stock-snps','0000883241',false),
+ ('stock-ter','0000097210',false),
+ ('stock-asx','0001122411',false),
+ ('stock-amkr','0001047127',false),
+ ('stock-cien','0000936395',false),
+ ('stock-lite','0001633978',false),
+ ('stock-cohr','0000820318',false),
+ ('stock-de','0000315189',false),
+ ('stock-hon','0000773840',false),
+ ('stock-etn','0001551182',false),
+ ('stock-emr','0000032604',false),
+ ('stock-itw','0000049826',false),
+ ('stock-ph','0000076334',false),
+ ('stock-cmi','0000026172',false),
+ ('stock-gev','0001996810',true),
+ ('stock-gehc','0001932393',false),
+ ('stock-rtx','0000101829',false),
+ ('stock-lmt','0000936468',false),
+ ('stock-noc','0001133421',false),
+ ('stock-gd','0000040533',false),
+ ('stock-lhx','0000202058',false),
+ ('stock-ktos','0001069258',false),
+ ('stock-hii','0001501585',false),
+ ('stock-avav','0001368622',false),
+ ('stock-rklb','0001819994',true),
+ ('stock-asts','0001780312',false),
+ ('stock-lunr','0001844452',false),
+ ('stock-rdw','0001819810',false),
+ ('stock-pl','0001836833',false),
+ ('stock-spir','0001816017',false),
+ ('stock-ionq','0001824920',true),
+ ('stock-rgti','0001838359',false),
+ ('stock-qbts','0001907982',false),
+ ('stock-qubt','0001758009',false),
+ ('stock-oklo','0001849056',true),
+ ('stock-smr','0001822966',false),
+ ('stock-leu','0001065059',false),
+ ('stock-ccj','0001009001',false),
+ ('stock-ceg','0001868275',true),
+ ('stock-vst','0001692819',false),
+ ('stock-nee','0000753308',false),
+ ('stock-duk','0001326160',false),
+ ('stock-so','0000092122',false),
+ ('stock-aep','0000004904',false),
+ ('stock-exc','0001109357',false),
+ ('stock-fslr','0001274494',false),
+ ('stock-enph','0001463101',false),
+ ('stock-be','0001664703',false),
+ ('stock-flnc','0001868941',false),
+ ('stock-cop','0001163165',false),
+ ('stock-slb','0000087347',false),
+ ('stock-eog','0000821189',false),
+ ('stock-oxy','0000797468',false),
+ ('stock-mpc','0001510295',false),
+ ('stock-psx','0001534701',false),
+ ('stock-vlo','0001035002',false),
+ ('stock-shel','0001306965',false),
+ ('stock-bp','0000313807',false),
+ ('stock-pbr','0001119639',false),
+ ('stock-baba','0001577552',false),
+ ('stock-pdd','0001737806',false),
+ ('stock-jd','0001549802',false),
+ ('stock-bidu','0001329099',false),
+ ('stock-ntes','0001110646',false),
+ ('stock-se','0001703399',false),
+ ('stock-meli','0001099590',false),
+ ('stock-cpng','0001834584',true),
+ ('stock-kb','0001445930',false),
+ ('stock-shg','0001263043',false),
+ ('stock-wf','0001264136',false),
+ ('stock-kt','0000892450',false),
+ ('stock-skm','0001015650',false),
+ ('stock-pkx','0000889132',false),
+ ('stock-kep','0000887225',false),
+ ('stock-lpl','0001290109',false),
+ ('stock-tm','0001094517',false),
+ ('stock-hmc','0000715153',false),
+ ('stock-sony','0000313838',false),
+ ('stock-sap','0001000184',false),
+ ('stock-nvs','0001114448',false),
+ ('stock-azn','0000901832',false),
+ ('stock-sny','0001121404',false),
+ ('stock-gsk','0001131399',false),
+ ('stock-hsbc','0001089113',false),
+ ('stock-ubs','0001610520',false),
+ ('stock-db','0001159508',false),
+ ('stock-c','0000831001',false),
+ ('stock-gs','0000886982',false),
+ ('stock-ms','0000895421',false),
+ ('stock-wfc','0000072971',false),
+ ('stock-axp','0000004962',false),
+ ('stock-cof','0000927628',false),
+ ('stock-blk','0002012383',false),
+ ('stock-bx','0001393818',false),
+ ('stock-kkr','0001404912',false),
+ ('stock-schw','0000316709',false),
+ ('stock-cme','0001156375',false),
+ ('stock-ice','0001571949',false),
+ ('stock-spgi','0000064040',false),
+ ('stock-mco','0001059556',false),
+ ('stock-cb','0000896159',false),
+ ('stock-pgr','0000080661',false),
+ ('stock-aon','0000315293',false),
+ ('stock-abbv','0001551152',false),
+ ('stock-mrk','0000310158',false),
+ ('stock-pfe','0000078003',false),
+ ('stock-amgn','0000318154',false),
+ ('stock-gild','0000882095',false),
+ ('stock-regn','0000872589',false),
+ ('stock-vrtx','0000875320',false),
+ ('stock-bmy','0000014272',false),
+ ('stock-mrna','0001682852',false),
+ ('stock-bntx','0001776985',false),
+ ('stock-isrg','0001035267',false),
+ ('stock-abt','0000001800',false),
+ ('stock-tmo','0000097745',false),
+ ('stock-dhr','0000313616',false),
+ ('stock-bsx','0000885725',false),
+ ('stock-syk','0000310764',false),
+ ('stock-mdt','0001613103',false),
+ ('stock-cvs','0000064803',false),
+ ('stock-ci','0001739940',false),
+ ('stock-elv','0001156039',false),
+ ('stock-hca','0000860730',false),
+ ('stock-ttwo','0000946581',false),
+ ('stock-rblx','0001315098',false),
+ ('stock-u','0001810806',false),
+ ('stock-spot','0001639920',false),
+ ('stock-uber','0001543151',false),
+ ('stock-lyft','0001759509',false),
+ ('stock-dash','0001792789',true),
+ ('stock-abnb','0001559720',false),
+ ('stock-bkng','0001075531',false),
+ ('stock-expe','0001324424',false),
+ ('stock-rcl','0000884887',false),
+ ('stock-ccl','0000815097',false),
+ ('stock-dal','0000027904',false),
+ ('stock-ual','0000100517',false),
+ ('stock-aal','0000006201',false),
+ ('stock-fdx','0001048911',false),
+ ('stock-ups','0001090727',false),
+ ('stock-unp','0000100885',false),
+ ('stock-csx','0000277948',false),
+ ('stock-gm','0001467858',false),
+ ('stock-f','0000037996',false),
+ ('stock-rivn','0001874178',false),
+ ('stock-lcid','0001811210',false),
+ ('stock-nio','0001736541',false),
+ ('stock-li','0001791706',false),
+ ('stock-xpev','0001810997',false),
+ ('stock-hd','0000354950',false),
+ ('stock-low','0000060667',false),
+ ('stock-tgt','0000027419',false),
+ ('stock-tjx','0000109198',false),
+ ('stock-nke','0000320187',false),
+ ('stock-lulu','0001397187',false),
+ ('stock-sbux','0000829224',false),
+ ('stock-mcd','0000063908',false),
+ ('stock-cmg','0001058090',false),
+ ('stock-yum','0001041061',false),
+ ('stock-pm','0001413329',false),
+ ('stock-mo','0000764180',false),
+ ('stock-pg','0000080424',false),
+ ('stock-cl','0000021665',false),
+ ('stock-mdlz','0001103982',false),
+ ('stock-t','0000732717',false),
+ ('stock-vz','0000732712',false),
+ ('stock-tmus','0001283699',false),
+ ('stock-cmcsa','0001166691',false),
+ ('stock-amt','0001053507',false),
+ ('stock-eqix','0001101239',false),
+ ('stock-dlr','0001297996',false),
+ ('stock-pld','0001045609',false),
+ ('stock-o','0000726728',false),
+ ('stock-fcx','0000831259',false),
+ ('stock-nem','0001164727',false),
+ ('stock-aa','0001675149',false),
+ ('stock-nue','0000073309',false),
+ ('stock-stld','0001022671',false),
+ ('stock-apd','0000002969',false),
+ ('stock-lin','0001707925',false),
+ ('stock-shw','0000089800',false),
+ ('stock-mmm','0000066740',false)
+), stock_assets as (
+ insert into public.event_radar_assets(id,market_scope,enabled) select asset,'stocks',true from issuers returning id
+)
+insert into public.event_radar_source_catalog(id,assets,family,interval_minutes,issuer_cik)
+select 'filings_'||i.asset,array[i.asset],'reference',360,i.cik from issuers i join stock_assets a on a.id=i.asset
+union all
+select 'earnings_'||i.asset,array[i.asset],'reference',720,i.cik from issuers i join stock_assets a on a.id=i.asset where i.quarters;
+insert into public.event_radar_source_catalog(id,assets,family,interval_minutes) values
+ ('sec_current_8k','{}','directory',5),('sec_current_10q','{}','directory',5),('sec_current_10k','{}','directory',5),
+ ('sec_current_6k','{}','directory',5),('sec_current_20f','{}','directory',5),('sec_current_40f','{}','directory',5);
+
+create table public.event_sec_filing_hints (
+ source_id text not null references public.event_radar_source_catalog(id),
+ accession text not null, form text not null, index_url text not null, accepted_at timestamptz not null, first_seen_at timestamptz not null,
+ verified_at timestamptz check(verified_at>=first_seen_at),
+ primary key(source_id,accession)
+);
+create index event_sec_hint_age on public.event_sec_filing_hints(first_seen_at) where verified_at is null;
+create index event_watchlist_by_asset on public.event_watchlist(asset_id);
+alter table public.event_sec_filing_hints enable row level security;
+revoke all on public.event_sec_filing_hints from public,anon,authenticated;
+grant select,insert,update,delete on public.event_sec_filing_hints to service_role;
+
+-- A recent index entry can also establish freshness on an issuer's very first submissions read.
+create or replace function public.index_verified_filing() returns trigger language plpgsql security invoker set search_path='' as $$
+begin
+ perform public.record_filing_event(new,new.source_at between new.observed_at-interval '1 hour' and new.observed_at and (
+  exists(select 1 from public.event_radar_source_state s where s.id=new.source_id and s.last_success is not null and new.source_at>=s.last_success-interval '15 minutes')
+  or exists(select 1 from public.event_sec_filing_hints h where h.source_id=new.source_id and h.accession=new.external_id
+    and h.form=new.facts->>'form' and h.accepted_at=new.source_at and h.first_seen_at between new.source_at and new.observed_at)));
+ return new;
+end $$;
+
+-- Discovery hints only schedule an issuer read. A hint cannot create an event or notification.
+alter function public.finish_event_radar_source(text,uuid,jsonb) rename to finish_event_radar_before_sec_current;
+create function public.finish_event_radar_source(p_source text,p_lease uuid,p_result jsonb)
+returns boolean language plpgsql security invoker set search_path='' as $$
+declare saved boolean; seen timestamptz; basis text; r jsonb; src text; accession text; cik text; accepted timestamptz; added int; prior_head timestamptz; matched timestamptz;
+begin
+ if left(p_source,12)='sec_current_' then select covered_until into prior_head from public.event_radar_source_state where id=p_source; end if;
+ saved:=public.finish_event_radar_before_sec_current(p_source,p_lease,p_result);
+ if not saved or p_result ? 'error' then return saved; end if;
+ seen:=(p_result->>'observed')::timestamptz;
+ if left(p_source,12)='sec_current_' then
+  basis:=case p_source when 'sec_current_8k' then '8-K' when 'sec_current_10q' then '10-Q' when 'sec_current_10k' then '10-K'
+   when 'sec_current_6k' then '6-K' when 'sec_current_20f' then '20-F' when 'sec_current_40f' then '40-F' end;
+  if basis is null or jsonb_typeof(p_result->'items') is distinct from 'array' or jsonb_array_length(p_result->'items')>300 or seen is null
+     or seen>clock_timestamp()+interval '5 minutes' then raise exception 'invalid_current_feed'; end if;
+  delete from public.event_sec_filing_hints where verified_at is null and first_seen_at<seen-interval '7 days';
+  if (p_result->>'gap')::boolean and (p_result->>'coveredUntil')::timestamptz>prior_head then
+   update public.event_radar_source_state s set next_attempt_at=least(next_attempt_at,seen)
+    where s.error_code is null and exists(select 1 from public.event_radar_source_catalog c join public.event_radar_assets a on c.id='filings_'||a.id
+     where c.id=s.id and c.enabled and a.enabled and a.market_scope='stocks');
+  end if;
+  for r in select value from jsonb_array_elements(p_result->'items') loop
+   accession:=r->>'accession'; cik:=r->>'cik'; accepted:=(r->>'at')::timestamptz;
+   if (cik~'^[0-9]{10}$' and cik::bigint>0 and accession~'^[0-9]{10}-[0-9]{2}-[0-9]{6}$' and r->>'form' in (basis,basis||'/A')
+    and r->>'url'='https://www.sec.gov/Archives/edgar/data/'||cik::bigint::text||'/'||replace(accession,'-','')||'/'||accession||'-index.htm'
+    and accepted<=seen+interval '5 minutes') is not true then raise exception 'invalid_current_filing_hint'; end if;
+   if accepted<seen-interval '7 days' then continue; end if;
+   for src in select c.id from public.event_radar_source_catalog c join public.event_radar_assets a on c.id='filings_'||a.id
+    where c.issuer_cik=cik and c.enabled and a.enabled and a.market_scope='stocks' loop
+    select min(o.observed_at) into matched from public.event_radar_observations o where o.source_id=src and o.external_id=accession
+     and o.subject='sec:'||cik and o.facts->>'form'=r->>'form' and o.source_at=accepted;
+    insert into public.event_sec_filing_hints values(src,accession,r->>'form',r->>'url',accepted,seen,case when matched is not null then greatest(matched,seen) end) on conflict do nothing;
+    get diagnostics added=row_count;
+    if added=0 and matched is not null then
+     update public.event_sec_filing_hints h set verified_at=greatest(h.first_seen_at,seen,matched)
+      where h.source_id=src and h.accession=r->>'accession' and h.form=r->>'form' and h.index_url=r->>'url'
+       and h.accepted_at=accepted and h.verified_at is null;
+    end if;
+    if added=1 and matched is null then
+     update public.event_radar_source_state set next_attempt_at=least(next_attempt_at,seen) where id=src and error_code is null;
+    end if;
+   end loop;
+  end loop;
+ elsif left(p_source,8)='filings_' and left(p_source,12)<>'filings_etp_' then
+  update public.event_sec_filing_hints h set verified_at=greatest(seen,h.first_seen_at)
+  where h.source_id=p_source and h.verified_at is null and exists(select 1 from public.event_radar_observations o
+   where o.source_id=h.source_id and o.external_id=h.accession and o.facts->>'form'=h.form and o.source_at=h.accepted_at
+    and o.subject='sec:'||(select issuer_cik from public.event_radar_source_catalog where id=p_source));
+  if exists(select 1 from public.event_sec_filing_hints h where h.source_id=p_source and h.verified_at is null and h.first_seen_at>=seen-interval '30 minutes') then
+   update public.event_radar_source_state set next_attempt_at=least(next_attempt_at,seen+interval '5 minutes') where id=p_source and error_code is null;
+  end if;
+ end if;
+ return saved;
+end $$;
+revoke all on function public.finish_event_radar_source(text,uuid,jsonb) from public,anon,authenticated;
+grant execute on function public.finish_event_radar_source(text,uuid,jsonb) to service_role;
+
+create function public.due_event_sec_sources(p_sources text[],p_limit integer)
+returns jsonb language sql stable security invoker set search_path='' as $$
+ with due as (
+  select c.id,s.last_attempt,
+   exists(select 1 from public.event_sec_filing_hints h where h.source_id=c.id and h.verified_at is null and h.first_seen_at>=now()-interval '30 minutes') as pending,
+   exists(select 1 from public.event_watchlist w where w.asset_id=c.assets[1]) as watched
+  from public.event_radar_source_catalog c left join public.event_radar_source_state s on s.id=c.id
+  where c.enabled and c.id=any(p_sources) and (left(c.id,8)='filings_' or left(c.id,9)='earnings_' or left(c.id,10)='ownership_' or c.id='sec_nvda')
+   and (s.lease_until is null or s.lease_until<=now()) and (s.next_attempt_at is null or s.next_attempt_at<=now())
+ ), ranked as (
+  select *,row_number() over(order by pending desc,watched desc,last_attempt nulls first,id) as urgent,
+    row_number() over(order by last_attempt nulls first,id) as oldest from due
+ ), budget as (select greatest(0,least(64,coalesce(p_limit,0))) as n),
+ selected as (
+  select id,case when urgent<=greatest(1,n-n/4) then 0 else 1 end as tier,urgent,oldest from ranked,budget
+  order by tier,case when urgent<=greatest(1,n-n/4) then urgent else oldest end,id limit (select n from budget)
+ )
+ select coalesce(jsonb_agg(id order by tier,case when tier=0 then urgent else oldest end,id),'[]') from selected
+$$;
+revoke all on function public.due_event_sec_sources(text[],integer) from public,anon,authenticated;
+grant execute on function public.due_event_sec_sources(text[],integer) to service_role;
+
+create or replace function public.claim_event_radar_source(p_source text)
+returns jsonb language plpgsql security invoker set search_path = '' as $$
+declare
+  claimed public.event_radar_source_state;
+begin
+  if not exists(select 1 from public.event_radar_source_catalog where id=p_source and enabled) then raise exception 'unknown source'; end if;
+  if exists(select 1 from public.event_radar_source_state paused
+    where paused.error_code in ('http_403','http_429') and paused.next_attempt_at>now()
+    and ((left(p_source,8)='filings_' or left(p_source,9)='earnings_' or left(p_source,10)='ownership_' or p_source='sec_nvda' or left(p_source,12)='sec_current_')
+      and (left(paused.id,8)='filings_' or left(paused.id,9)='earnings_' or left(paused.id,10)='ownership_' or paused.id='sec_nvda' or left(paused.id,12)='sec_current_')
+    or (p_source like 'project!_%' escape '!' or p_source in ('bitcoin_core','geth_releases','geth_security','geth_citations','baby_unlocks','tia_unlocks'))
+      and (paused.id like 'project!_%' escape '!' or paused.id in ('bitcoin_core','geth_releases','geth_security','geth_citations','baby_unlocks','tia_unlocks'))))
+    then return null; end if;
+  insert into public.event_radar_source_state as s (id,last_attempt,ok,lease_id,lease_until)
+    values (p_source,now(),false,gen_random_uuid(),now()+interval '2 minutes')
+  on conflict(id) do update set last_attempt=now(),lease_id=gen_random_uuid(),lease_until=now()+interval '2 minutes'
+    where (s.lease_until is null or s.lease_until <= now()) and (s.next_attempt_at is null or s.next_attempt_at <= now())
+  returning * into claimed;
+  if claimed.id is null then return null; end if;
+  return jsonb_build_object('lease',claimed.lease_id,'lastSuccess',claimed.last_success,'page',claimed.cursor_page,'etag',claimed.page_etag,'coveredUntil',claimed.covered_until,'hashes',case when p_source='bitcoin_chain' then (select coalesce(jsonb_agg(sample.hash),'[]'::jsonb) from (
+     select candidates.hash from (select o.facts->>'hash' as hash,max(o.source_at) as latest from public.event_radar_observations o where o.source_id='midgard_actions' group by 1 order by latest desc limit 12) candidates
+     left join lateral(select obs.facts,obs.observed_at from public.event_radar_observations obs where obs.source_id='bitcoin_chain' and obs.external_id=candidates.hash order by obs.observed_at desc limit 1) prev on true
+     where prev.observed_at is null or (prev.facts->>'confirmations')::bigint<6 or (prev.facts->>'status'='not_found' and (prev.facts->>'retryAfter')::timestamptz<=now()) order by prev.observed_at nulls first,candidates.latest desc limit 2) sample) end);
+end
+$$;
+notify pgrst,'reload schema';
+
+-- Private inputs for event-relative US regular-session charts. Raw prices have no client grants.
+create table public.event_equity_daily_state (
+ asset_id text primary key references public.event_radar_assets(id),
+ instrument bigint, last_attempt timestamptz not null, last_success timestamptz, through_at timestamptz,
+ next_attempt timestamptz not null, lease uuid, lease_until timestamptz, error_code text
+);
+create table public.event_equity_daily_closes (
+ asset_id text not null references public.event_equity_daily_state(asset_id), trade_day date not null,
+ close_usd numeric not null check(close_usd>0), observed_at timestamptz not null,
+ available boolean not null default true, primary key(asset_id,trade_day)
+);
+alter table public.event_equity_daily_state enable row level security;
+alter table public.event_equity_daily_closes enable row level security;
+revoke all on public.event_equity_daily_state,public.event_equity_daily_closes from public,anon,authenticated;
+grant select,insert,update on public.event_equity_daily_state,public.event_equity_daily_closes to service_role;
+
+create function public.claim_event_equity_daily(p_sources text[]) returns jsonb language plpgsql security invoker set search_path='' as $$
+declare chosen record; stamp timestamptz:=clock_timestamp(); token uuid:=gen_random_uuid();
+begin
+ if not pg_try_advisory_xact_lock(706281920215) then return null; end if;
+ if exists(select 1 from public.event_equity_daily_state where last_attempt>stamp-interval '31 seconds'
+  or error_code in ('http_403','http_429') and next_attempt>stamp) then return null; end if;
+ select a.id,c.issuer_cik into chosen from public.event_radar_assets a
+ join public.event_radar_source_catalog c on c.id='filings_'||a.id and c.enabled and c.id=any(p_sources)
+ left join public.event_equity_daily_state s on s.asset_id=a.id
+ where a.enabled and a.market_scope='stocks' and c.issuer_cik is not null
+  and (s.next_attempt is null or s.next_attempt<=stamp) and (s.lease_until is null or s.lease_until<=stamp)
+ order by exists(select 1 from public.event_watchlist w where w.asset_id=a.id) desc,s.last_attempt asc nulls first,a.id limit 1;
+ if not found then return null; end if;
+ insert into public.event_equity_daily_state(asset_id,last_attempt,next_attempt,lease,lease_until)
+ values(chosen.id,stamp,stamp+interval '2 minutes',token,stamp+interval '2 minutes')
+ on conflict(asset_id) do update set last_attempt=excluded.last_attempt,next_attempt=excluded.next_attempt,lease=token,lease_until=excluded.lease_until;
+ return jsonb_build_object('asset',chosen.id,'cik',chosen.issuer_cik,'lease',token);
+end $$;
+
+create function public.finish_event_equity_daily(p_asset text,p_lease uuid,p_result jsonb) returns boolean language plpgsql security invoker set search_path='' as $$
+declare state public.event_equity_daily_state; seen timestamptz:=clock_timestamp(); item jsonb; day date;
+ prior date; first_day date; last_day date; instrument_id bigint; through_at timestamptz; code text; retry timestamptz;
+begin
+ select * into state from public.event_equity_daily_state where asset_id=p_asset and lease=p_lease and lease_until>seen for update;
+ if not found then return false; end if;
+ code:=p_result->>'error';
+ if code is not null then
+  if code!~'^[a-z0-9_]{1,48}$' then raise exception 'invalid_daily_error'; end if;
+  retry:=greatest(seen+case when code in ('http_429','http_403') then interval '30 minutes' when code in ('identity_mismatch','http_404') then interval '1 day' else interval '30 minutes' end,(p_result->>'retryAt')::timestamptz);
+  update public.event_equity_daily_state set error_code=code,next_attempt=retry,lease=null,lease_until=null where asset_id=p_asset;
+  return true;
+ end if;
+ instrument_id:=(p_result->>'instrument')::bigint;through_at:=(p_result->>'through')::timestamptz;
+ if (instrument_id>0 and through_at<=seen and jsonb_typeof(p_result->'days')='array'
+  and jsonb_array_length(p_result->'days') between 1 and 100) is not true then raise exception 'invalid_daily_window'; end if;
+ if state.instrument is not null and state.instrument<>instrument_id then
+  update public.event_equity_daily_state set error_code='identity_mismatch',next_attempt=seen+interval '1 day',lease=null,lease_until=null where asset_id=p_asset;
+  return false;
+ end if;
+ if state.through_at>through_at then raise exception 'daily_watermark_regressed'; end if;
+ for item in select value from jsonb_array_elements(p_result->'days') loop
+  day:=(item->>'day')::date;
+  if (item->>'day'=to_char(day,'YYYY-MM-DD') and day<=(through_at at time zone 'America/New_York')::date
+   and extract(isodow from day)<=5 and jsonb_typeof(item->'close')='number' and (item->>'close')::numeric>0
+   and (prior is null or day>prior)) is not true then raise exception 'invalid_daily_close'; end if;
+  first_day:=coalesce(first_day,day);last_day:=day;prior:=day;
+  insert into public.event_equity_daily_closes as old(asset_id,trade_day,close_usd,observed_at) values(p_asset,day,(item->>'close')::numeric,seen)
+  on conflict(asset_id,trade_day) do update set close_usd=excluded.close_usd,observed_at=seen,available=true
+   where old.close_usd<>excluded.close_usd or not old.available;
+ end loop;
+ update public.event_equity_daily_closes b set available=false,observed_at=seen where b.asset_id=p_asset and b.available
+  and b.trade_day between first_day and last_day and not exists(select 1 from jsonb_array_elements(p_result->'days') i where (i->>'day')::date=b.trade_day);
+ update public.event_equity_daily_state set error_code=null,last_success=seen,next_attempt=seen+interval '22 hours',instrument=instrument_id,
+  through_at=(p_result->>'through')::timestamptz,lease=null,lease_until=null where asset_id=p_asset;
+ return true;
+end $$;
+revoke all on function public.claim_event_equity_daily(text[]),public.finish_event_equity_daily(text,uuid,jsonb) from public,anon,authenticated;
+grant execute on function public.claim_event_equity_daily(text[]),public.finish_event_equity_daily(text,uuid,jsonb) to service_role;
+
+-- SEC filings carry their verified issuer on the release itself.
+create or replace function public.related_event_chart_markers(p_asset text,p_current text,p_sources text[],p_start timestamptz,p_end timestamptz,p_limit integer)
+returns table(id uuid,source text,title text,at_time timestamptz,time_basis text)
+language sql stable security invoker set search_path='' as $$
+ with linked as (
+  select l.event_id,l.asset_id from public.event_radar_links l where l.asset_id=p_asset
+  union
+  select e.id,e.asset_id from public.event_radar_releases e
+  join public.event_radar_assets a on a.id=e.asset_id and a.market_scope='stocks' and a.enabled
+  join public.event_radar_source_catalog c on c.id=e.source_id and c.enabled and c.issuer_cik is not null
+  where e.asset_id=p_asset and c.id in ('filings_'||p_asset,'ownership_'||p_asset) and c.id=any(p_sources)
+   and e.external_id~'^[0-9]{10}-[0-9]{2}-[0-9]{6}$'
+ ), candidates as (
+  select e.id,e.source_id,v.tag,v.facts,
+   case when v.facts->>'observationOnly'='true' or v.facts->>'dateOnly'='true' then e.first_seen_at
+        else v.published_at end as marker_at,
+   case when v.facts->>'observationOnly'='true' or v.facts->>'dateOnly'='true' then 'detected'
+        when v.facts->>'documentSchedule'='true' then 'document'
+        when v.facts->>'factor'='governance' then 'submitted'
+        when v.facts->>'factor'='escrow' then 'ledger' else 'published' end as basis
+  from linked l
+  join public.event_radar_assets a on a.id=l.asset_id and a.enabled
+  join public.event_radar_releases e on e.id=l.event_id
+  join public.event_radar_source_catalog c on c.id=e.source_id and c.enabled and c.id=any(p_sources)
+  join public.event_radar_release_versions v on v.event_id=e.id and v.version=1
+  join lateral (select n.facts from public.event_radar_release_versions n where n.event_id=e.id order by version desc limit 1) latest on true
+  where l.asset_id=p_asset and p_start<p_end and p_end-p_start<=interval '169 hours'
+    and e.id::text<>p_current and (p_asset<>'nvda' or 'sec-'||e.external_id<>p_current) and ('sec-'||p_asset||'-'||e.external_id)<>p_current
+    and coalesce(latest.facts->>'status','')<>'review' and coalesce(v.facts->>'status','')<>'review'
+    and (v.facts->>'kind'<>'incident' or (v.facts->'timeline'->0->'assets') ? p_asset)
+    and (v.facts->>'factor' is distinct from 'exchange_notice' or (v.facts->'noticeAssets') ? p_asset)
+    and (a.market_scope='stocks' or not exists(select 1 from public.event_binance_directory d where d.asset_id=l.asset_id and d.conflict))
+    and (a.market_scope='stocks' or not exists(select 1 from public.event_upbit_directory d where d.asset_id=l.asset_id and d.conflict))
+ ) select id,source_id,left(coalesce(nullif(facts->>'title',''),case
+    when source_id='op_foundation_supply' and facts->>'status'='observed' then 'OP 재단 유통량 보고 · '||(facts->>'asOfDate')
+    when source_id='op_foundation_supply' and facts->>'status'='plan' then 'OP 회계연도 말 유통량 전망 · '||(facts->>'period')
+    when source_id='sui_supply' then 'SUI 유통량 계획 · '||(facts->>'period')
+    when left(source_id,10)='ownership_' then '내부자 거래 신고 · '||tag
+    when facts->>'kind'='filing' then 'SEC 기업 공시 · '||tag
+    when facts->>'kind'='incident' then '서비스 상태 공지 · '||tag
+    else tag end),220),marker_at,basis from candidates
+ where marker_at>=p_start and marker_at<=least(p_end,now())
+ order by marker_at,id limit greatest(0,least(coalesce(p_limit,0),24))
+$$;
+notify pgrst,'reload schema';
+
+-- An executed release is identified by its canonical transaction and release log index.
+insert into public.event_radar_source_catalog(id,assets,family,interval_minutes)
+values ('arb_vesting_releases','{arb}','event',10);
+
+alter function public.store_event_radar_fact(text,jsonb,timestamptz) rename to store_event_radar_before_arb_releases;
+create function public.store_event_radar_fact(p_source text,p_item jsonb,p_seen timestamptz)
+returns text language plpgsql security invoker set search_path='' as $$
+declare
+ f jsonb:=p_item->'facts'; tx text:=f->>'tx'; ext text:=p_item->>'externalId';
+ at_time timestamptz:=(p_item->>'published')::timestamptz; eid uuid; prev public.event_radar_release_versions;
+begin
+ if p_source<>'arb_vesting_releases' then return public.store_event_radar_before_arb_releases(p_source,p_item,p_seen); end if;
+ if (p_item->'assets'='["arb"]'::jsonb and p_item->>'tag'='ARB' and tx~'^0x[a-f0-9]{64}$'
+   and p_item->>'url'='https://arbiscan.io/tx/'||tx and p_seen is not null and at_time<=p_seen and at_time=(p_item->>'updated')::timestamptz
+   and f->>'kind'='factor' and f->>'factor'='vesting_release' and f->>'status'='executed' and f->>'importance'='normal'
+   and f->'chainId'='42161'::jsonb and f->>'blockHash'~'^0x[a-f0-9]{64}$' and f->>'height'~'^[1-9][0-9]{0,14}$'
+   and f->>'owner'='0x15533b77981cda0f85c4f9a485237df4285d6844' and f->>'tokenContract'='0x912ce59144191c1204e64559fe8253a0e49e6548'
+   and f->>'destination'~'^0x[a-f0-9]{40}$' and f->>'destination' not in (f->>'owner','0x0000000000000000000000000000000000000000')
+   and jsonb_typeof(f->'releaseIndex')='number' and f->>'releaseIndex'~'^(0|[1-9][0-9]{0,7})$'
+   and jsonb_typeof(f->'transferIndex')='number' and (f->>'releaseIndex')::int+1=(f->>'transferIndex')::int
+   and ext=tx||':'||(f->>'releaseIndex') and f->>'amount'~'^(0|[1-9][0-9]{0,11})([.][0-9]{1,18})?$' and (f->>'amount')::numeric>0
+   and exists(select 1 from public.event_radar_source_catalog c join public.event_radar_assets a on a.id='arb' and a.enabled
+    where c.id=p_source and c.enabled and c.assets=array['arb'])
+  ) is not true then raise exception 'invalid_arb_release'; end if;
+ perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(p_source||ext,42161));
+ select id into eid from public.event_radar_releases where source_id=p_source and external_id=ext;
+ if eid is not null then
+  select * into strict prev from public.event_radar_release_versions where event_id=eid and version=1;
+  if prev.facts<>f or prev.published_at<>at_time then raise exception 'conflicting_arb_release'; end if;
+  return 'unchanged';
+ end if;
+ insert into public.event_radar_releases(source_id,external_id,asset_id,first_seen_at) values(p_source,ext,'arb',p_seen) returning id into eid;
+ insert into public.event_radar_links(event_id,asset_id) values(eid,'arb');
+ insert into public.event_radar_release_versions(event_id,version,tag,source_url,published_at,source_updated_at,detected_at,change_kind,live_observation,facts,source_event_at)
+ values(eid,1,'ARB',p_item->>'url',at_time,at_time,p_seen,'first',coalesce((p_item->>'live')::boolean,false) and at_time>=p_seen-interval '1 hour'
+   and exists(select 1 from public.event_radar_source_state where id=p_source and page_etag like 'arb-v1:%' and covered_until<=at_time),f,at_time);
+ return 'first';
+end $$;
+revoke all on function public.store_event_radar_fact(text,jsonb,timestamptz) from public, anon, authenticated;
+grant execute on function public.store_event_radar_fact(text,jsonb,timestamptz) to service_role;
+
+create or replace function public.set_event_radar_preferences_v3(p_owner uuid,p_asset text,p_releases boolean,p_corrections boolean,p_minimum text,p_quiet_from integer,p_quiet_to integer,p_revision integer,p_security boolean,p_incidents boolean,p_factors boolean)
+returns text language plpgsql security definer set search_path='' as $$
+declare result text;
+begin
+ if p_factors and (p_asset not in ('atom','xrp') and not exists(select 1 from public.event_radar_source_catalog c where c.id in ('arb_vesting_releases','baby_unlocks','tia_unlocks','op_foundation_supply') and c.enabled and p_asset=any(c.assets)) or not public.exchange_user_has_coin_pro(p_owner)) then return 'forbidden'; end if;
+ result:=public.set_event_radar_preferences_v2(p_owner,p_asset,p_releases,p_corrections,p_minimum,p_quiet_from,p_quiet_to,p_revision,p_security,p_incidents);
+ if result='ok' then update public.event_radar_alert_settings set factor_alerts=p_factors where user_id=p_owner and asset_id=p_asset; end if;
+ return result;
+end $$;
+
+create or replace view public.event_radar_coin_eligible with (security_invoker=true) as
+ select s.user_id,s.asset_id,s.changed_at,e.source_id,r.event_id,r.version,r.tag,jsonb_set(r.facts,'{importance}',to_jsonb((case when r.facts->>'kind'='incident' and r.facts->'timeline'->-1 ? 'highAssets' and not ((r.facts->'timeline'->-1->'highAssets') ? s.asset_id) then 'normal' else r.facts->>'importance' end)::text)) as facts,r.change_kind,r.published_at,r.live_observation,
+ case when r.change_kind='first' then r.published_at else coalesce(r.source_event_at,r.source_updated_at) end as effective_at
+ from public.event_radar_alert_settings s join public.event_radar_assets a on a.id=s.asset_id and a.enabled
+ join public.event_radar_links l on l.asset_id=s.asset_id join public.event_radar_releases e on e.id=l.event_id
+ join public.event_radar_source_catalog c on c.id=e.source_id and c.enabled
+ join public.event_radar_release_versions r on r.event_id=e.id
+ where (s.minimum='normal' or (case when r.facts->>'kind'='incident' and r.facts->'timeline'->-1 ? 'highAssets' and not ((r.facts->'timeline'->-1->'highAssets') ? s.asset_id) then 'normal' else r.facts->>'importance' end)='high' or r.change_kind in ('update','correction','tag_changed') and exists(select 1 from public.event_radar_inbox prev where prev.user_id=s.user_id and prev.event_id=r.event_id and prev.asset_id=s.asset_id and prev.version<r.version and not prev.replay))
+ and case r.facts->>'kind' when 'release' then (s.releases and r.change_kind='first' or s.corrections and r.change_kind='tag_changed')
+ when 'factor' then (r.facts->>'factor'='exchange_notice' and (case e.source_id when 'upbit_notices' then s.upbit_alerts when 'binance_notices' then s.binance_alerts when 'bithumb_notices' then s.bithumb_alerts else false end) and r.facts->>'status'<>'review' and r.change_kind in ('first','update','correction')) or s.factor_alerts and ((r.facts->>'factor'='escrow' and r.facts->>'status' in ('executed','cancelled')) or (e.source_id='arb_vesting_releases' and s.asset_id='arb' and r.facts->>'status'='executed') or r.facts->>'factor'='governance' or e.source_id in ('baby_unlocks','tia_unlocks','op_foundation_supply') and r.facts->>'status' in ('plan','unavailable') and s.asset_id=any(c.assets)) and r.change_kind in ('first','update','correction')
+ when 'advisory' then s.security_advisories and (r.change_kind in ('first','update') or s.corrections and r.change_kind='correction')
+ when 'incident' then s.exchange_incidents and (r.facts->'timeline'->-1->'assets') ? s.asset_id and (r.change_kind in ('first','update') or s.corrections and r.change_kind='correction') else false end
+ and (s.quiet_from is null or (s.quiet_from<s.quiet_to and extract(hour from now() at time zone 'Asia/Seoul') not between s.quiet_from and s.quiet_to-1)
+ or (s.quiet_from>s.quiet_to and extract(hour from now() at time zone 'Asia/Seoul') between s.quiet_to and s.quiet_from-1))
+ and not exists(select 1 from public.event_radar_release_versions n where n.event_id=r.event_id and n.version>r.version and n.change_kind<>'metadata')
+ and not exists(select 1 from public.account_deletion_requests d where d.user_id=s.user_id and d.status in ('pending','processing','failed'))
+ and public.exchange_user_has_coin_pro(s.user_id);
+
+create or replace function public.related_event_chart_markers(p_asset text,p_current text,p_sources text[],p_start timestamptz,p_end timestamptz,p_limit integer)
+returns table(id uuid,source text,title text,at_time timestamptz,time_basis text)
+language sql stable security invoker set search_path='' as $$
+ with linked as (
+  select l.event_id,l.asset_id from public.event_radar_links l where l.asset_id=p_asset
+  union
+  select e.id,e.asset_id from public.event_radar_releases e
+  join public.event_radar_assets a on a.id=e.asset_id and a.market_scope='stocks' and a.enabled
+  join public.event_radar_source_catalog c on c.id=e.source_id and c.enabled and c.issuer_cik is not null
+  where e.asset_id=p_asset and c.id in ('filings_'||p_asset,'ownership_'||p_asset) and c.id=any(p_sources)
+   and e.external_id~'^[0-9]{10}-[0-9]{2}-[0-9]{6}$'
+ ), candidates as (
+  select e.id,e.source_id,v.tag,v.facts,
+   case when v.facts->>'observationOnly'='true' or v.facts->>'dateOnly'='true' then e.first_seen_at
+        else v.published_at end as marker_at,
+   case when v.facts->>'observationOnly'='true' or v.facts->>'dateOnly'='true' then 'detected'
+        when v.facts->>'documentSchedule'='true' then 'document'
+        when v.facts->>'factor'='governance' then 'submitted'
+        when v.facts->>'factor' in ('escrow','vesting_release') then 'ledger' else 'published' end as basis
+  from linked l
+  join public.event_radar_assets a on a.id=l.asset_id and a.enabled
+  join public.event_radar_releases e on e.id=l.event_id
+  join public.event_radar_source_catalog c on c.id=e.source_id and c.enabled and c.id=any(p_sources)
+  join public.event_radar_release_versions v on v.event_id=e.id and v.version=1
+  join lateral (select n.facts from public.event_radar_release_versions n where n.event_id=e.id order by version desc limit 1) latest on true
+  where l.asset_id=p_asset and p_start<p_end and p_end-p_start<=interval '169 hours'
+    and e.id::text<>p_current and (p_asset<>'nvda' or 'sec-'||e.external_id<>p_current) and ('sec-'||p_asset||'-'||e.external_id)<>p_current
+    and coalesce(latest.facts->>'status','')<>'review' and coalesce(v.facts->>'status','')<>'review'
+    and (v.facts->>'kind'<>'incident' or (v.facts->'timeline'->0->'assets') ? p_asset)
+    and (v.facts->>'factor' is distinct from 'exchange_notice' or (v.facts->'noticeAssets') ? p_asset)
+    and (a.market_scope='stocks' or not exists(select 1 from public.event_binance_directory d where d.asset_id=l.asset_id and d.conflict))
+    and (a.market_scope='stocks' or not exists(select 1 from public.event_upbit_directory d where d.asset_id=l.asset_id and d.conflict))
+ ) select id,source_id,left(coalesce(nullif(facts->>'title',''),case
+    when source_id='op_foundation_supply' and facts->>'status'='observed' then 'OP 재단 유통량 보고 · '||(facts->>'asOfDate')
+    when source_id='op_foundation_supply' and facts->>'status'='plan' then 'OP 회계연도 말 유통량 전망 · '||(facts->>'period')
+    when source_id='arb_vesting_releases' then 'ARB 재단 베스팅 지급'
+    when source_id='sui_supply' then 'SUI 유통량 계획 · '||(facts->>'period')
+    when left(source_id,10)='ownership_' then '내부자 거래 신고 · '||tag
+    when facts->>'kind'='filing' then 'SEC 기업 공시 · '||tag
+    when facts->>'kind'='incident' then '서비스 상태 공지 · '||tag
+    else tag end),220),marker_at,basis from candidates
+ where marker_at>=p_start and marker_at<=least(p_end,now())
+ order by marker_at,id limit greatest(0,least(coalesce(p_limit,0),24))
+$$;
+notify pgrst,'reload schema';
+
+-- An asset-directory entry alone cannot create a public instrument or a market.
+create table public.event_binance_candidates (
+ symbol text primary key, asset_id text not null unique, provider_id text not null, name text not null,
+ created_at timestamptz not null, last_seen timestamptz not null, active boolean not null, conflict boolean not null default false
+);
+create table public.event_binance_announced_pairs (
+ external_id text not null, asset_id text not null references public.event_radar_assets, quote text not null,
+ primary key(external_id,asset_id,quote)
+);
+alter table public.event_binance_candidates enable row level security;
+alter table public.event_binance_announced_pairs enable row level security;
+revoke all on public.event_binance_candidates,public.event_binance_announced_pairs from public,anon,authenticated;
+grant select,insert,update on public.event_binance_candidates,public.event_binance_announced_pairs to service_role;
+create index event_binance_announced_market on public.event_binance_announced_pairs(asset_id,quote);
+
+alter function public.finish_event_radar_source(text,uuid,jsonb) rename to finish_event_radar_before_announced_pairs;
+create function public.finish_event_radar_source(p_source text,p_lease uuid,p_result jsonb)
+returns boolean language plpgsql security invoker set search_path='' as $$
+declare saved boolean; r jsonb; sym text; id text; seen timestamptz;
+begin
+ saved:=public.finish_event_radar_before_announced_pairs(p_source,p_lease,p_result);
+ if not saved or p_source<>'binance_directory' or p_result ? 'error' or not(p_result ? 'candidates')
+  or (p_result->>'directoryComplete')::boolean is not true then return saved; end if;
+ seen:=(p_result->>'observed')::timestamptz;
+ if jsonb_typeof(p_result->'candidates')<>'array' or jsonb_array_length(p_result->'candidates')>5000 then raise exception 'invalid_binance_candidates'; end if;
+ update public.event_binance_candidates set active=false where active;
+ for r in select value from jsonb_array_elements(p_result->'candidates') loop
+  sym:=r->>'symbol';
+  if (length(sym) between 1 and 15 and sym!~'[[:cntrl:][:space:][:punct:]]' and sym=upper(sym)
+   and r->>'providerId'~'^[1-9][0-9]{0,15}$' and length(r->>'name') between 1 and 120 and (r->>'name')!~'[<>[:cntrl:]]'
+   and (r->>'created')::timestamptz<=seen) is not true then raise exception 'invalid_binance_candidate'; end if;
+  id:=case when sym~'^[A-Z0-9]+$' then 'binance-'||lower(sym) else 'binance-utf8-'||encode(convert_to(sym,'UTF8'),'hex') end;
+  insert into public.event_binance_candidates as c(symbol,asset_id,provider_id,name,created_at,last_seen,active)
+  values(sym,id,r->>'providerId',r->>'name',(r->>'created')::timestamptz,seen,true)
+  on conflict(symbol) do update set active=true,last_seen=excluded.last_seen,
+   conflict=c.conflict or (c.provider_id,c.name,c.created_at) is distinct from (excluded.provider_id,excluded.name,excluded.created_at);
+ end loop;
+ -- A reused ticker must also suppress deliveries for the older instrument after launch.
+ update public.event_binance_directory d set conflict=true from public.event_binance_candidates c
+ where d.symbol=c.symbol and not d.conflict and (c.conflict or (c.provider_id,c.name,c.created_at) is distinct from (d.provider_id,d.name,d.created_at));
+ if not(p_result ? 'retryAt') then
+  update public.event_radar_source_state s set next_attempt_at=least(s.next_attempt_at,p.next_check)
+  from (select min(greatest(seen+interval '5 minutes',(v.facts->>'effectiveAt')::timestamptz)) next_check
+   from public.event_binance_announced_pairs ap join public.event_binance_directory d on d.asset_id=ap.asset_id and not d.conflict and not(ap.quote=any(d.quotes))
+   join public.event_radar_releases e on e.source_id='binance_notices' and e.external_id=ap.external_id
+   cross join lateral(select facts from public.event_radar_release_versions where event_id=e.id order by version desc limit 1) v
+   where v.facts->>'status'='spot_listing' and not(v.facts ? 'listingFollowup') and (v.facts->>'effectiveAt')::timestamptz>seen-interval '48 hours') p
+  where s.id=p_source and s.error_code is null and p.next_check is not null;
+ end if;
+ return true;
+end $$;
+revoke all on function public.finish_event_radar_source(text,uuid,jsonb) from public,anon,authenticated;
+grant execute on function public.finish_event_radar_source(text,uuid,jsonb) to service_role;
+
+create or replace function public.read_binance_notice_directory() returns jsonb language sql stable security invoker set search_path='' as $$
+ select coalesce(jsonb_agg(to_jsonb(rows) order by asset_id),'[]'::jsonb) from (
+  select d.symbol,d.asset_id,d.name,d.created_at as created,d.provider_id as "providerId",d.quotes,d.listed,d.conflict,
+   cardinality(d.quotes)=0 as pretrade, (select jsonb_object_agg(p.external_id,p.quotes) from (
+    select external_id,array_agg(quote order by quote) as quotes from public.event_binance_announced_pairs where asset_id=d.asset_id group by external_id
+   ) p) as announced
+  from public.event_binance_directory d join public.event_radar_assets a on a.id=d.asset_id and a.enabled
+  union all
+  select c.symbol,c.asset_id,c.name,c.created_at,c.provider_id,'{}'::text[],false,c.conflict,true,null::jsonb
+  from public.event_binance_candidates c where c.active and c.last_seen>now()-interval '2 hours'
+  and not exists(select 1 from public.event_binance_directory d where d.symbol=c.symbol)
+  and not exists(select 1 from public.event_radar_source_catalog s where s.id='binance_notices' and lower(c.symbol)=any(s.assets))
+ ) rows
+$$;
+
+-- The adapter has matched the original Spot listing clause, name, pair and opening time.
+-- Repeat the directory identity check within the same transaction as the event write.
+create function public.record_binance_announced_pairs(p_item jsonb,p_seen timestamptz)
+returns void language plpgsql security invoker set search_path='' as $$
+declare r jsonb; c public.event_binance_candidates; d public.event_binance_directory;
+ ext text:=p_item->>'externalId'; f jsonb:=p_item->'facts'; aid text; q text; pair_list jsonb;
+begin
+ if (p_item->>'directoryVerified'='true' and ext~'^[a-f0-9]{32}$'
+  and p_item->>'url'='https://www.binance.com/en/support/announcement/detail/'||ext
+  and f->>'status'='spot_listing' and (f->>'effectiveAt')::timestamptz>=(p_item->>'published')::timestamptz
+  and jsonb_typeof(p_item->'plannedAssets')='array' and jsonb_array_length(p_item->'plannedAssets') between 1 and 128)
+  is not true then raise exception 'invalid_binance_listing_evidence'; end if;
+ perform 1 from public.event_radar_source_catalog where id='binance_notices' and enabled for update;
+ if not found then raise exception 'disabled_binance_notices'; end if;
+ for r in select value from jsonb_array_elements(p_item->'plannedAssets') loop
+  aid:=r->>'id';
+  select * into c from public.event_binance_candidates where asset_id=aid;
+  select * into d from public.event_binance_directory where asset_id=aid;
+  if (c.asset_id is not null and not c.conflict and (c.active and c.last_seen>now()-interval '2 hours' or d.asset_id=aid)
+   and not coalesce(d.conflict,false) and c.created_at<=(p_item->>'published')::timestamptz
+   and (c.symbol,c.provider_id,c.name,c.created_at)=(r->>'symbol',r->>'providerId',r->>'name',(r->>'created')::timestamptz)
+   and (d.asset_id is null or (d.symbol,d.provider_id,d.name,d.created_at)=(c.symbol,c.provider_id,c.name,c.created_at))
+   and (p_item->'assets') ? aid) is not true then raise exception 'unverified_binance_candidate'; end if;
+  pair_list:=f->'noticeMarkets'->aid;
+  if (jsonb_typeof(pair_list)='array' and jsonb_array_length(pair_list) between 1 and 32 and pair_list ? (f->'chartQuotes'->>aid)) is not true
+   then raise exception 'unverified_binance_pair'; end if;
+  insert into public.event_radar_assets(id,enabled,market_scope) values(aid,true,'crypto') on conflict do nothing;
+  insert into public.event_binance_directory(symbol,asset_id,provider_id,name,created_at,quotes,listed,first_seen,last_seen)
+   values(c.symbol,aid,c.provider_id,c.name,c.created_at,'{}',false,p_seen,p_seen) on conflict(symbol) do nothing;
+  update public.event_radar_source_catalog set assets=array_append(assets,aid) where id='binance_notices' and not(aid=any(assets));
+  for q in select jsonb_array_elements_text(pair_list) loop
+   if (q~'^[A-Z0-9]{1,12}$' and q<>c.symbol) is not true then raise exception 'invalid_binance_announced_pair'; end if;
+   insert into public.event_binance_announced_pairs values(ext,aid,q) on conflict do nothing;
+  end loop;
+ end loop;
+end $$;
+revoke all on function public.record_binance_announced_pairs(jsonb,timestamptz) from public,anon,authenticated;
+grant execute on function public.record_binance_announced_pairs(jsonb,timestamptz) to service_role;
+
+create or replace function public.store_event_radar_before_foundation_supply(p_source text,p_item jsonb,p_seen timestamptz) returns text language plpgsql security invoker set search_path='' as $$
+begin
+ if p_source='binance_notices' and p_item ? 'plannedAssets' then
+  perform public.record_binance_announced_pairs(p_item,p_seen);
+ end if;
+ if p_source='binance_notices' and p_item->'facts'->>'status'='review' and exists(
+  select 1 from public.event_binance_announced_pairs p join public.event_radar_releases e on e.external_id=p.external_id and e.source_id=p_source
+  cross join lateral(select source_updated_at from public.event_radar_release_versions where event_id=e.id order by version desc limit 1) v
+  where p.external_id=p_item->>'externalId' and v.source_updated_at>=(p_item->>'updated')::timestamptz) then return 'unchanged'; end if;
+ -- A worker still using its older fixed allowlist cannot retract an event matched by the full directory.
+ if p_source='binance_notices' and not (p_item ? 'relatedListing') and coalesce((p_item->>'directoryVerified')::boolean,false)=false then
+  perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(p_item->>'externalId',3331));
+  if exists(select 1 from public.event_radar_releases e join public.event_radar_links l on l.event_id=e.id
+    where e.source_id=p_source and e.external_id=p_item->>'externalId' and l.asset_id like 'binance-%')
+   then return 'unchanged'; end if;
+ end if;
+ if p_source='binance_notices' and exists(select 1 from jsonb_array_elements_text(p_item->'assets') a
+  join public.event_binance_directory d on d.asset_id=a where d.conflict or (p_item->>'published')::timestamptz<d.created_at and d.asset_id like 'binance-%')
+ then raise exception 'unverified_binance_asset'; end if;
+ if p_source='binance_notices' and p_item->'facts'->>'status' in ('spot_listing','spot_pair_removal','delisting_notice') then
+  if exists(select 1 from jsonb_array_elements_text(p_item->'assets') a
+    join public.event_binance_directory d on d.asset_id=a and a like 'binance-%'
+    where exists(select 1 from (select jsonb_array_elements_text(p_item->'facts'->'noticeMarkets'->a) quote
+       union select p_item->'facts'->'chartQuotes'->>a) market where market.quote is not null and not(market.quote=any(d.quotes))
+       and not (p_item->'facts'->>'status'='spot_listing' and exists(select 1 from public.event_binance_announced_pairs p
+         where p.external_id=p_item->>'externalId' and p.asset_id=d.asset_id and p.quote=market.quote))))
+   then raise exception 'unverified_binance_pair'; end if;
+  if p_item->'facts' ? 'noticeProduct' and ((p_item->'facts'->>'noticeProduct'='bstocks'
+     and p_item->'facts'->>'status'='spot_listing' and jsonb_typeof(p_item->'facts'->'effectiveAt')='string'
+     and not exists(select 1 from jsonb_array_elements_text(p_item->'assets') a where not exists(
+       select 1 from public.event_binance_directory d where d.asset_id=a and translate(d.name,'（）','()') like '%(bStocks)'))) is not true)
+   then raise exception 'unverified_binance_product'; end if;
+ end if;
+ return public.store_event_radar_before_binance_directory(p_source,p_item,p_seen);
+end $$;
+
+create or replace function public.claim_listing_frame(p_source text)
+returns jsonb language plpgsql security invoker set search_path='' as $$
+declare job record; key uuid:=gen_random_uuid();
+begin
+ if not pg_catalog.pg_try_advisory_xact_lock(82615013) then return null; end if;
+ select e.id,l.asset_id,v.published_at,v.facts->'chartQuotes'->>l.asset_id as quote into job from public.event_radar_releases e
+ join public.event_radar_source_catalog c on c.id=e.source_id and c.enabled
+ join public.event_radar_links l on l.event_id=e.id
+ join lateral(select r.published_at,r.facts from public.event_radar_release_versions r where r.event_id=e.id order by r.version desc limit 1) v on true
+ left join public.event_bithumb_frames b on b.event_id=e.id and b.asset_id=l.asset_id
+ where e.source_id=p_source and p_source in ('upbit_notices','binance_notices') and v.facts->'chartQuotes' ? l.asset_id and v.facts->>'status'<>'review' and (b.quote_asset is distinct from v.facts->'chartQuotes'->>l.asset_id or not coalesce(b.complete,false) and (b.next_attempt is null or b.next_attempt<=now())) and (b.lease_until is null or b.lease_until<=now())
+ and (p_source<>'binance_notices' or not exists(select 1 from public.event_binance_directory d
+     where d.asset_id=l.asset_id and not ((v.facts->'chartQuotes'->>l.asset_id)=any(d.quotes))
+     and exists(select 1 from public.event_binance_announced_pairs p where p.asset_id=d.asset_id and p.quote=v.facts->'chartQuotes'->>l.asset_id)))
+ order by b.next_attempt nulls first,v.published_at desc,e.id,l.asset_id limit 1;
+ if not found then return null; end if;
+ insert into public.event_bithumb_frames as existing(event_id,asset_id,quote_asset,lease,lease_until) values(job.id,job.asset_id,job.quote,key,now()+interval '2 minutes')
+ on conflict(event_id,asset_id) do update set bars=case when existing.quote_asset=job.quote then existing.bars else '{}'::jsonb end,
+  checked_at=case when existing.quote_asset=job.quote then existing.checked_at end,complete=false,quote_asset=job.quote,lease=key,lease_until=excluded.lease_until;
+ return jsonb_build_object('id',job.id,'asset',job.asset_id,'published',job.published_at,'lease',key,'source',p_source,'quote',job.quote);
+end $$;
+
+create or replace function public.claim_event_spot_week(p_venue text)
+returns jsonb language plpgsql security invoker set search_path='' as $$
+declare job public.event_spot_weeks; last_closed timestamptz:=date_bin(interval '1 hour',now(),timestamptz '2000-01-03 00:00Z');
+begin
+ select * into job from public.event_spot_weeks
+ where venue=p_venue and week_start<last_closed and coalesce(covered_until,week_start)<least(week_start+interval '168 hours',last_closed)
+   and (next_attempt is null or next_attempt<=now()) and (lease_until is null or lease_until<=now())
+ and (p_venue<>'binance' or not exists(select 1 from public.event_binance_directory d
+     where d.asset_id=event_spot_weeks.asset and not(event_spot_weeks.quote=any(d.quotes))
+     and exists(select 1 from public.event_binance_announced_pairs p where p.asset_id=d.asset_id and p.quote=event_spot_weeks.quote)))
+ order by week_start desc,checked_at nulls first,asset,quote limit 1 for update skip locked;
+ if not found then return null; end if;
+ update public.event_spot_weeks set lease=gen_random_uuid(),lease_until=now()+interval '90 seconds'
+ where (venue,asset,quote,week_start)=(job.venue,job.asset,job.quote,job.week_start) returning * into job;
+ return jsonb_build_object('venue',job.venue,'asset',job.asset,'quote',job.quote,'week',job.week_start,'lease',job.lease,
+   'start',coalesce(job.covered_until,job.week_start),'end',least(job.week_start+interval '168 hours',last_closed));
+end $$;
+notify pgrst,'reload schema';
+
+-- Retain the calendar's limits per source, original event identity and asset-specific links.
+create function public.event_factor_cards_v2(p_sources text[],p_asset text,p_upcoming boolean,p_limit int)
+returns table(id uuid,source text,asset text,tag text,facts jsonb,original text,observed timestamptz,updated timestamptz,published timestamptz,
+ revision integer,change text,material_change text,had_correction boolean)
+language sql stable security invoker set search_path='' as $$
+ with latest as (
+  select e.id,e.source_id,coalesce(p_asset,e.asset_id) asset_id,e.external_id,v.*,e.first_seen_at
+  from public.event_radar_releases e
+  join public.event_radar_source_catalog c on c.id=e.source_id and c.enabled and c.id=any(p_sources)
+  join public.event_radar_assets a on a.id=e.asset_id and a.enabled
+  cross join lateral (select s.* from public.event_radar_release_versions s where s.event_id=e.id order by version desc limit 1) v
+  where (p_asset is null or exists(select 1 from public.event_radar_links l where l.event_id=e.id and l.asset_id=p_asset))
+    and v.facts->>'kind'='factor'
+ ), dated as (
+  select l.*,case when source_id='baby_unlocks' then greatest(date_trunc('month',now() at time zone 'UTC') at time zone 'UTC',((facts->>'fromMonth')||'-01')::date::timestamp at time zone 'UTC')
+   when source_id='tia_unlocks' then (facts->>'endDate')::date::timestamp at time zone 'UTC'
+   when facts ? 'period' then ((facts->>'period')||'-01')::date::timestamp at time zone 'UTC'
+   else (facts->>'effectiveAt')::timestamptz end target,
+   case when version=1 and not coalesce((facts->>'observationOnly')::boolean,false) then published_at else source_updated_at end activity
+  from latest l
+ ), available as (
+  select d.* from dated d where not p_upcoming
+   or (source_id='binance_notices' and facts->>'status'='spot_listing' and not(facts ? 'listingFollowup') and target>=now()
+       and not exists(select 1 from public.event_radar_links l join public.event_binance_directory b on b.asset_id=l.asset_id and b.conflict
+           where l.event_id=d.id and (p_asset is null or l.asset_id=p_asset)))
+   or ((source_id in ('arb_vesting','atom_gov') or exists(select 1 from public.event_factor_snapshots s where s.source_id=d.source_id and d.external_id=any(s.external_ids)))
+       and facts->>'status' in ('plan','scheduled','voting_period','observed')
+       and case when source_id='tia_unlocks' then (facts->>'endDate')::date>=(now() at time zone 'UTC')::date
+         when facts ? 'period' then facts->>'period'>=to_char(now() at time zone 'UTC','YYYY-MM') else target>=now() end)
+ ), ranked as (
+  select d.*,row_number() over(partition by source_id order by
+   case when not p_upcoming and source_id='xrp_escrows' and facts->>'status'='scheduled' then 1 else 0 end,
+   case when p_upcoming then target end,case when not p_upcoming then activity end desc,
+   case when source_id='bls_macro' then facts->>'period' end desc,id) rank from available d
+ )
+ select r.id,r.source_id,r.asset_id,r.tag,r.facts,r.source_url,r.first_seen_at,r.source_updated_at,r.published_at,
+  r.version,r.change_kind,
+  (select v.change_kind from public.event_radar_release_versions v where v.event_id=r.id and v.change_kind<>'metadata' order by v.version desc limit 1),
+  exists(select 1 from public.event_radar_release_versions v where v.event_id=r.id and v.change_kind='correction')
+ from ranked r where rank<=greatest(1,least(p_limit,50))
+ order by case when p_upcoming then target end,case when not p_upcoming and source_id='xrp_escrows' and facts->>'status'='scheduled' then 1 else 0 end,
+  case when not p_upcoming then activity end desc,case when source_id='bls_macro' then facts->>'period' end desc,r.id
+$$;
+revoke all on function public.event_factor_cards_v2(text[],text,boolean,int) from public,anon,authenticated;
+grant execute on function public.event_factor_cards_v2(text[],text,boolean,int) to service_role;
+
+create or replace function public.event_factor_cards(p_sources text[],p_asset text,p_upcoming boolean,p_limit int)
+returns table(id uuid,source text,asset text,tag text,facts jsonb,original text,observed timestamptz,updated timestamptz,published timestamptz)
+language sql stable security invoker set search_path='' as $$
+ select c.id,c.source,c.asset,c.tag,c.facts,c.original,c.observed,c.updated,c.published
+ from public.event_factor_cards_v2(p_sources,p_asset,p_upcoming,p_limit) c
+$$;
+notify pgrst,'reload schema';
+
+-- 20261130152000_event_factor_notice_filter.sql
+create function public.event_factor_cards_v3(p_sources text[],p_asset text,p_upcoming boolean,p_limit int,p_statuses text[])
+returns table(id uuid,source text,asset text,tag text,facts jsonb,original text,observed timestamptz,updated timestamptz,published timestamptz,
+ revision integer,change text,material_change text,had_correction boolean)
+language sql stable security invoker set search_path='' as $$
+ with latest as (
+  select e.id,e.source_id,coalesce(p_asset,e.asset_id) asset_id,e.external_id,v.*,e.first_seen_at
+  from public.event_radar_releases e
+  join public.event_radar_source_catalog c on c.id=e.source_id and c.enabled and c.id=any(p_sources)
+  join public.event_radar_assets a on a.id=e.asset_id and a.enabled
+  cross join lateral (select s.* from public.event_radar_release_versions s where s.event_id=e.id order by version desc limit 1) v
+  where (p_asset is null or exists(select 1 from public.event_radar_links l where l.event_id=e.id and l.asset_id=p_asset))
+    and v.facts->>'kind'='factor'
+    and (p_statuses is null or (v.facts->>'factor'='exchange_notice' and v.facts->>'status'=any(p_statuses)))
+ ), dated as (
+  select l.*,case when source_id='baby_unlocks' then greatest(date_trunc('month',now() at time zone 'UTC') at time zone 'UTC',((facts->>'fromMonth')||'-01')::date::timestamp at time zone 'UTC')
+   when source_id='tia_unlocks' then (facts->>'endDate')::date::timestamp at time zone 'UTC'
+   when facts ? 'period' then ((facts->>'period')||'-01')::date::timestamp at time zone 'UTC'
+   else (facts->>'effectiveAt')::timestamptz end target,
+   case when version=1 and not coalesce((facts->>'observationOnly')::boolean,false) then published_at else source_updated_at end activity
+  from latest l
+ ), available as (
+  select d.* from dated d where not p_upcoming
+   or (source_id='binance_notices' and facts->>'status'='spot_listing' and not(facts ? 'listingFollowup') and target>=now()
+       and not exists(select 1 from public.event_radar_links l join public.event_binance_directory b on b.asset_id=l.asset_id and b.conflict
+           where l.event_id=d.id and (p_asset is null or l.asset_id=p_asset)))
+   or ((source_id in ('arb_vesting','atom_gov') or exists(select 1 from public.event_factor_snapshots s where s.source_id=d.source_id and d.external_id=any(s.external_ids)))
+       and facts->>'status' in ('plan','scheduled','voting_period','observed')
+       and case when source_id='tia_unlocks' then (facts->>'endDate')::date>=(now() at time zone 'UTC')::date
+         when facts ? 'period' then facts->>'period'>=to_char(now() at time zone 'UTC','YYYY-MM') else target>=now() end)
+ ), ranked as (
+  select d.*,row_number() over(partition by source_id order by
+   case when not p_upcoming and source_id='xrp_escrows' and facts->>'status'='scheduled' then 1 else 0 end,
+   case when p_upcoming then target end,case when not p_upcoming then activity end desc,
+   case when source_id='bls_macro' then facts->>'period' end desc,id) rank from available d
+ )
+ select r.id,r.source_id,r.asset_id,r.tag,r.facts,r.source_url,r.first_seen_at,r.source_updated_at,r.published_at,
+  r.version,r.change_kind,
+  (select v.change_kind from public.event_radar_release_versions v where v.event_id=r.id and v.change_kind<>'metadata' order by v.version desc limit 1),
+  exists(select 1 from public.event_radar_release_versions v where v.event_id=r.id and v.change_kind='correction')
+ from ranked r where rank<=greatest(1,least(p_limit,50))
+ order by case when p_upcoming then target end,case when not p_upcoming and source_id='xrp_escrows' and facts->>'status'='scheduled' then 1 else 0 end,
+  case when not p_upcoming then activity end desc,case when source_id='bls_macro' then facts->>'period' end desc,r.id
+$$;
+revoke all on function public.event_factor_cards_v3(text[],text,boolean,int,text[]) from public,anon,authenticated;
+grant execute on function public.event_factor_cards_v3(text[],text,boolean,int,text[]) to service_role;
+
+create or replace function public.event_factor_cards_v2(p_sources text[],p_asset text,p_upcoming boolean,p_limit int)
+returns table(id uuid,source text,asset text,tag text,facts jsonb,original text,observed timestamptz,updated timestamptz,published timestamptz,
+ revision integer,change text,material_change text,had_correction boolean)
+language sql stable security invoker set search_path='' as $$
+ select * from public.event_factor_cards_v3(p_sources,p_asset,p_upcoming,p_limit,null)
+$$;
+notify pgrst,'reload schema';
+
+-- 20261130160000_event_upbit_warnings.sql
+create or replace function public.store_event_radar_listing_fact(p_source text,p_item jsonb,p_seen timestamptz)
+returns text language plpgsql security invoker set search_path='' as $$
+declare
+ f jsonb:=p_item->'facts'; ext text:=p_item->>'externalId'; link text:=p_item->>'url'; stage text:=f->>'status';
+ posted timestamptz:=(p_item->>'published')::timestamptz; updated timestamptz:=(p_item->>'updated')::timestamptz;
+ ids text[]; eid uuid; prev public.event_radar_release_versions; queued public.event_bithumb_review; change text;
+begin
+ if p_source not in ('bithumb_notices','upbit_notices','binance_notices') then return public.store_event_radar_prior_fact(p_source,p_item,p_seen); end if;
+ if ((case p_source
+   when 'bithumb_notices' then ext~'^[1-9][0-9]{0,11}$' and link='https://feed.bithumb.com/notice/'||ext
+   when 'upbit_notices' then ext~'^([a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}|[1-9][0-9]{0,11})$' and link='https://www.upbit.com/service_center/notice?id='||ext||'&view=share'
+   when 'binance_notices' then ext~'^[a-f0-9]{32}$' and link='https://www.binance.com/en/support/announcement/detail/'||ext end) and f->>'kind'='factor' and f->>'factor'='exchange_notice'
+  and length(f->>'title') between 1 and 300 and length(f::text)<(case when p_source='binance_notices' then 32000 else 3000 end) and f->>'importance' in ('normal','high')
+  and jsonb_typeof(p_item->'assets')='array' and p_seen is not null and posted<=updated and updated<=p_seen+interval '5 minutes'
+  and (f->>'noticeModifiedAt')::timestamptz<=updated and stage in ('spot_listing','spot_pair_removal','review','unrelated','notice_revision','krw_listing','delisting_notice','warning','warning_extended','warning_lifted',
+   'wallet_resumption_notice','deposit_resumption_notice','withdrawal_resumption_notice','wallet_pause_notice','deposit_pause_notice','withdrawal_pause_notice')) is not true
+ then raise exception 'invalid_bithumb_notice'; end if;
+ perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(ext,3331));
+ select * into queued from public.event_bithumb_review where external_id=ext and source_id=p_source;
+ select id into eid from public.event_radar_releases where source_id=p_source and external_id=ext for update;
+ select * into prev from public.event_radar_release_versions where event_id=eid order by version desc limit 1;
+ if updated<greatest(queued.source_updated_at,prev.source_updated_at) then return 'unchanged'; end if;
+ if stage in ('review','unrelated') then
+   if stage='review' or eid is not null then
+     insert into public.event_bithumb_review values(ext,f->>'title',posted,updated,p_seen,p_source)
+     on conflict(source_id,external_id) do update set title=excluded.title,source_updated_at=excluded.source_updated_at;
+   elsif queued.external_id is not null then delete from public.event_bithumb_review where external_id=ext and source_id=p_source; end if;
+   if eid is null then return 'unchanged'; end if;
+   ids:=array(select asset_id from public.event_radar_links where event_id=eid order by asset_id);
+   f:=f||jsonb_build_object('status','review','importance','normal','noticeAssets',ids);
+ else
+   ids:=array(select distinct a from jsonb_array_elements_text(p_item->'assets') a order by a);
+   if p_source='upbit_notices' and exists(select 1 from public.event_upbit_directory d where d.asset_id=any(ids) and d.conflict)
+    or cardinality(ids) not between 1 and (case when p_source='binance_notices' then 128 else 12 end) or f->'noticeAssets' is distinct from to_jsonb(ids)
+    or not exists(select 1 from public.event_radar_source_catalog c where c.id=p_source and c.enabled and ids<@c.assets)
+    or exists(select 1 from unnest(ids) a where not exists(select 1 from public.event_radar_assets s where s.id=a and s.enabled))
+    then raise exception 'unverified_bithumb_asset'; end if;
+ end if;
+ if p_source<>'bithumb_notices' and stage not in ('review','unrelated') then
+   if (stage not in ('spot_listing','spot_pair_removal','delisting_notice') and not (p_source='upbit_notices' and stage in ('warning','warning_extended','warning_lifted'))) or
+      jsonb_typeof(f->'chartQuotes') is distinct from 'object' or jsonb_typeof(f->'noticeMarkets') is distinct from 'object' or
+      exists(select 1 from unnest(ids) a where jsonb_typeof(f->'noticeMarkets'->a) is distinct from 'array'
+        or (stage<>'delisting_notice' or (f->'chartQuotes') ? a) and not coalesce((f->'chartQuotes'->>a)~'^[A-Z0-9]{1,12}$',false)
+        or stage<>'delisting_notice' and not ((f->'noticeMarkets'->a) ? (f->'chartQuotes'->>a))) then raise exception 'invalid_notice_markets'; end if;
+ end if;
+ if prev.version is not null and f=prev.facts then return 'unchanged'; end if;
+ if prev.version is not null and p_source<>'binance_notices' and updated=prev.source_updated_at and f->>'status'<>'review' and prev.facts->>'status'<>'review' then return 'conflict'; end if;
+ if stage not in ('review','unrelated') then delete from public.event_bithumb_review where external_id=ext and source_id=p_source; end if;
+ if eid is null then
+   insert into public.event_radar_releases(source_id,external_id,asset_id,first_seen_at)
+    values(p_source,ext,ids[1],coalesce(queued.first_seen_at,p_seen)) returning id into eid;
+ else
+   update public.event_radar_releases set asset_id=ids[1] where id=eid;
+ end if;
+ change:=case when prev.version is null then 'first' when f->'noticeAssets' is distinct from prev.facts->'noticeAssets'
+   or stage='notice_revision' and f->>'title'<>prev.facts->>'title' then 'correction'
+   when f->'noticeMarkets' is distinct from prev.facts->'noticeMarkets' or f->'terms' is distinct from prev.facts->'terms' then 'update'
+   when f->>'status'<>prev.facts->>'status' then 'update' else 'metadata' end;
+ insert into public.event_radar_release_versions(event_id,version,tag,source_url,published_at,source_updated_at,detected_at,change_kind,live_observation,facts,source_event_at)
+ values(eid,coalesce(prev.version,0)+1,(case p_source when 'upbit_notices' then '업비트' when 'binance_notices' then '바이낸스' else '빗썸' end)||' 공지 '||ext,link,coalesce(prev.published_at,queued.published_at,posted),updated,p_seen,change,
+  coalesce((p_item->>'live')::boolean,false) and (p_source<>'binance_notices' or prev.version is null or updated>prev.source_updated_at) and stage not in ('review','unrelated') and queued.external_id is null, f,updated);
+ delete from public.event_radar_links where event_id=eid and not(asset_id=any(ids));
+ insert into public.event_radar_links select eid,unnest(ids) on conflict do nothing;
+ return change;
+end $$;
+notify pgrst,'reload schema';
+
+-- 20261130161000_event_upbit_prior_warning.sql
+create table public.event_upbit_warning_references (
+ event_id uuid not null, version integer not null, prior_id text not null,
+ primary key(event_id,version),
+ foreign key(event_id,version) references public.event_radar_release_versions(event_id,version) on delete cascade,
+ check(prior_id ~ '^([a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}|[1-9][0-9]{0,11})$')
+);
+alter table public.event_upbit_warning_references enable row level security;
+revoke all on public.event_upbit_warning_references from public,anon,authenticated;
+grant select,insert on public.event_upbit_warning_references to service_role;
+
+alter function public.store_event_radar_fact(text,jsonb,timestamptz) rename to store_event_radar_before_warning_reference;
+create function public.store_event_radar_fact(p_source text,p_item jsonb,p_seen timestamptz)
+returns text language plpgsql security invoker set search_path='' as $$
+declare result text;
+begin
+ result:=public.store_event_radar_before_warning_reference(p_source,p_item,p_seen);
+ if p_source='upbit_notices' and p_item ? 'priorWarning' and result in ('first','update','correction','metadata','unchanged') then
+   insert into public.event_upbit_warning_references(event_id,version,prior_id)
+   select e.id,v.version,p_item->>'priorWarning' from public.event_radar_releases e
+   join public.event_radar_release_versions v on v.event_id=e.id
+   where e.source_id=p_source and e.external_id=p_item->>'externalId' and e.external_id<>p_item->>'priorWarning'
+     and v.facts=p_item->'facts' and v.source_updated_at=(p_item->>'updated')::timestamptz
+     and v.facts->>'status' in ('warning_extended','warning_lifted')
+   order by v.version desc limit 1 on conflict do nothing;
+ end if;
+ return result;
+end $$;
+revoke all on function public.store_event_radar_fact(text,jsonb,timestamptz) from public,anon,authenticated;
+grant execute on function public.store_event_radar_fact(text,jsonb,timestamptz) to service_role;
+notify pgrst,'reload schema';
+
+-- 20261130162000_event_upbit_warning_followups.sql
+create index event_upbit_warning_refs_prior on public.event_upbit_warning_references(prior_id);
+create function public.event_upbit_warning_followups(p_event uuid,p_asset text)
+returns table(id uuid,stage text,published timestamptz)
+language sql stable security invoker set search_path='' as $$
+ select e.id,v.facts->>'status',v.published_at
+ from public.event_radar_releases p
+ join public.event_upbit_warning_references x on x.prior_id=p.external_id
+ join public.event_radar_releases e on e.id=x.event_id and e.source_id=p.source_id
+ join lateral(select r.version,r.facts,r.published_at from public.event_radar_release_versions r
+   where r.event_id=e.id order by r.version desc limit 1) v on v.version=x.version
+ where p.id=p_event and p.source_id='upbit_notices' and v.facts->>'status' in ('warning_extended','warning_lifted')
+   and exists(select 1 from public.event_radar_links l where l.event_id=e.id and l.asset_id=p_asset)
+   and exists(select 1 from public.event_radar_links l where l.event_id=p.id and l.asset_id=p_asset)
+ order by v.published_at desc,e.id limit 8
+$$;
+revoke all on function public.event_upbit_warning_followups(uuid,text) from public,anon,authenticated;
+grant execute on function public.event_upbit_warning_followups(uuid,text) to service_role;
+notify pgrst,'reload schema';
+
+-- 20261130163500_event_ownership_issuers.sql
+-- Reuse the verified issuer CIK and stock identity from the existing SEC filing source.
+insert into public.event_radar_source_catalog(id,assets,family,interval_minutes,issuer_cik)
+select 'ownership_'||a.id,array[a.id],'reference',15,c.issuer_cik
+from public.event_radar_assets a join public.event_radar_source_catalog c on c.id='filings_'||a.id
+where a.market_scope='stocks' and a.id in ('amzn','meta','mu','nflx','stock-coin','stock-hood','stock-pltr','stock-stx');
+
+-- 20261130223000_event_product_activity.sql
+begin;
+alter table public.product_events drop constraint if exists product_events_event_name_check;
+alter table public.product_events add constraint product_events_event_name_check check (event_name in (
+  'home_snapshot_viewed', 'home_perpetual_opened', 'perpetual_snapshot_viewed',
+  'pro_gate_viewed', 'pro_cta_clicked', 'monitor_created', 'monitor_failed', 'scenario_triggered',
+  'scenario_opened', 'journal_saved', 'paywall_viewed', 'auth_started', 'auth_completed',
+  'store_opened', 'purchase_started', 'store_purchase_succeeded', 'entitlement_sync_pending',
+  'purchase_failed', 'purchase_cancelled', 'entitlement_activated', 'verified_trial_started',
+  'trial_converted', 'subscription_cancelled', 'subscription_expired',
+  'news_impact_viewed', 'news_source_opened', 'news_to_market_opened',
+  'news_alert_opted_in', 'news_alert_opened', 'news_journal_saved', 'radar_activity'
+));
+commit;
+
+create or replace function public.event_asset_activity(p_sources text[])
+returns jsonb language sql stable security invoker set search_path='' as $$
+  with sources as (
+    select c.id,c.assets,c.issuer_cik,c.interval_minutes,s.last_success,s.ok
+    from public.event_radar_source_catalog c left join public.event_radar_source_state s on s.id=c.id
+    where c.enabled and c.id=any(p_sources)
+  ), checks as (
+    select a.asset,max(s.last_success) checked,
+      bool_or(s.ok is false or (s.last_success is not null and s.last_success < now()-make_interval(mins=>s.interval_minutes+5))) delayed,
+      bool_or(s.last_success is null) missing
+    from sources s cross join lateral unnest(s.assets) a(asset)
+    where s.id not in ('binance_directory','upbit_directory')
+    group by a.asset
+  ), published as (
+    select l.asset_id asset,max(v.published_at) published from public.event_radar_links l
+    join public.event_radar_releases e on e.id=l.event_id join sources s on s.id=e.source_id
+    join public.event_radar_release_versions v on v.event_id=e.id group by l.asset_id
+    union all
+    select s.assets[1],max(o.source_at) from public.event_radar_observations o join sources s on s.id=o.source_id
+    where o.subject='sec:'||s.issuer_cik and o.facts?'form' group by s.assets[1]
+  ), latest as (select asset,max(published) published from published group by asset)
+  select coalesce(jsonb_object_agg(c.asset,jsonb_build_object('published',l.published,'checked',c.checked,'delayed',c.delayed,'missing',c.missing)),'{}'::jsonb)
+  from checks c left join latest l using(asset)
+$$;
+revoke all on function public.event_asset_activity(text[]) from public,anon,authenticated;
+grant execute on function public.event_asset_activity(text[]) to service_role;
+notify pgrst,'reload schema';
+
+create or replace function public.claim_event_radar_notice_core(p_owner uuid,p_token uuid,p_replay_event uuid default null)
+returns jsonb language plpgsql security definer set search_path='' as $$
+declare
+  -- Only the published dispatcher sets this transaction-local scope. Development replays keep their original path.
+  allowed text[] := string_to_array(nullif(current_setting('chartradar.push_sources',true),''),',');
+  dest public.push_tokens;
+  v public.event_radar_release_versions;
+  notice public.event_radar_notices;
+  today date := (now() at time zone 'Asia/Seoul')::date;
+  local_hour integer := extract(hour from now() at time zone 'Asia/Seoul');
+begin
+  perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(p_owner::text,719));
+  update public.event_radar_notices set status='unknown',failure_code='worker_interrupted'
+    where user_id=p_owner and status='requested' and attempt_at<now()-interval '5 minutes';
+  if exists(select 1 from public.account_deletion_requests
+      where user_id=p_owner and status in ('pending','processing','failed')) then return null; end if;
+  select * into dest from public.push_tokens where id=p_token and user_id=p_owner and platform='android' and provider='fcm' and enabled for update;
+  if not found then return null; end if;
+  select * into notice from public.event_radar_notices where user_id=p_owner and token_id=p_token and status='retry_pending'
+    and replay=(p_replay_event is not null) and (p_replay_event is null or event_id=p_replay_event) and retry_at<=now()
+    and exists(select 1 from public.event_radar_inbox b join public.event_radar_eligible q on q.user_id=b.user_id and q.asset_id=b.asset_id and (q.event_id,q.version)=(b.event_id,b.version)
+      where (b.user_id,b.event_id,b.version,b.replay)=(public.event_radar_notices.user_id,public.event_radar_notices.event_id,public.event_radar_notices.version,public.event_radar_notices.replay)
+      and (allowed is null or exists(select 1 from public.event_radar_releases e where e.id=b.event_id and e.source_id=any(allowed)))
+      and (b.replay or q.effective_at between now()-interval '1 hour' and now())
+      and q.device_market=any(dest.markets) and q.changed_at<=b.delivered_at)
+    order by retry_at,id limit 1 for update;
+  if found then
+    update public.event_radar_notices set status='requested',attempt_at=now(),attempts=attempts+1 where id=notice.id returning * into notice;
+    select * into strict v from public.event_radar_release_versions where event_id=notice.event_id and version=notice.version;
+    return jsonb_build_object('id',notice.id,'bindingTime',floor(extract(epoch from dest.last_registered_at)*1000)::bigint,'attempts',notice.attempts,'receipt',notice.receipt_secret,'event',v.event_id,'asset',(select b.asset_id from public.event_radar_inbox b where (b.user_id,b.event_id,b.version,b.replay)=(notice.user_id,notice.event_id,notice.version,notice.replay)),'tag',v.tag,'published',v.published_at,'kind',v.facts->>'kind','source',(select source_id from public.event_radar_releases where id=v.event_id),'change',v.change_kind);
+  end if;
+  if p_replay_event is not null then perform public.deliver_event_radar_inbox(array(select id from public.event_radar_source_catalog where enabled),p_owner,p_replay_event); end if;
+  select r.* into v from public.event_radar_inbox b join public.event_radar_release_versions r on (r.event_id,r.version)=(b.event_id,b.version)
+    where b.user_id=p_owner and b.push_eligible and b.replay=(p_replay_event is not null) and (p_replay_event is null or b.event_id=p_replay_event) and b.delivered_at>=now()-interval '1 hour'
+    and exists(select 1 from public.event_radar_eligible q where q.user_id=b.user_id and q.event_id=b.event_id and q.version=b.version and q.asset_id=b.asset_id and q.changed_at<=b.delivered_at and q.device_market=any(dest.markets))
+    and (allowed is null or exists(select 1 from public.event_radar_releases e where e.id=b.event_id and e.source_id=any(allowed)))
+    and not exists(select 1 from public.event_radar_notices n where n.user_id=b.user_id and n.event_id=b.event_id and n.version=b.version and n.replay=b.replay)
+    order by (r.facts->>'importance'='high') desc,b.delivered_at desc limit 1;
+  if not found then return null; end if;
+  insert into public.event_radar_notices(user_id,event_id,version,token_id,replay) values(p_owner,v.event_id,v.version,p_token,p_replay_event is not null)
+    returning * into notice;
+  return jsonb_build_object('id',notice.id,'bindingTime',floor(extract(epoch from dest.last_registered_at)*1000)::bigint,'attempts',notice.attempts,'receipt',notice.receipt_secret,'event',v.event_id,'asset',(select b.asset_id from public.event_radar_inbox b where (b.user_id,b.event_id,b.version,b.replay)=(notice.user_id,notice.event_id,notice.version,notice.replay)),'tag',v.tag,'published',v.published_at,'kind',v.facts->>'kind','source',(select source_id from public.event_radar_releases where id=v.event_id),
+    'change',v.change_kind);
+end $$;
+
+create or replace function public.claim_published_event_notice(p_owner uuid,p_token uuid,p_sources text[])
+returns jsonb language plpgsql security definer set search_path='' as $$
+begin
+  if coalesce(cardinality(p_sources),0)=0 then return null; end if;
+  perform set_config('chartradar.push_sources',array_to_string(p_sources,','),true);
+  return public.claim_event_radar_notice(p_owner,p_token,null);
+end $$;
+revoke all on function public.claim_published_event_notice(uuid,uuid,text[]) from public,anon,authenticated;
+grant execute on function public.claim_published_event_notice(uuid,uuid,text[]) to service_role;
+
+-- Page from the durable inbox first. Expanding the full eligibility view across every owner
+-- before LIMIT caused the first page to exceed the dispatcher RPC timeout at 1,000 owners.
+create or replace function public.event_radar_dispatch_targets(p_sources text[],p_limit integer)
+returns table(owner_id uuid,device_id uuid) language plpgsql stable security definer set search_path='' as $$
+declare
+  pending record;
+  selected_device uuid;
+  devices uuid[] := '{}';
+  batch_size integer := greatest(1, least(coalesce(p_limit,50),50));
+begin
+  for pending in
+    select b.user_id,b.event_id,b.asset_id,b.version,b.delivered_at,n.token_id
+    from public.event_radar_inbox b
+    join public.event_radar_releases e on e.id=b.event_id and e.source_id=any(p_sources)
+    left join public.event_radar_notices n on n.user_id=b.user_id and n.event_id=b.event_id and n.version=b.version and not n.replay
+    where b.push_eligible and not b.replay and b.delivered_at>=now()-interval '1 hour'
+      and (n.id is null or (n.status='retry_pending' and n.retry_at<=now()))
+      and exists(select 1 from public.push_tokens t where t.user_id=b.user_id and t.enabled and t.platform='android' and t.provider='fcm')
+    order by b.delivered_at,b.user_id,b.event_id,b.version
+  loop
+    select t.id into selected_device
+    from public.push_tokens t
+    where t.user_id=pending.user_id and t.enabled and t.platform='android' and t.provider='fcm'
+      and (pending.token_id is null or t.id=pending.token_id)
+      and exists(select 1 from public.event_radar_eligible q
+        where q.user_id=pending.user_id and q.event_id=pending.event_id and q.asset_id=pending.asset_id
+          and q.version=pending.version and q.changed_at<=pending.delivered_at and q.device_market=any(t.markets)
+          and q.effective_at between now()-interval '1 hour' and now())
+    order by t.last_registered_at desc,t.id limit 1;
+    if selected_device is not null and not (selected_device=any(devices)) then
+      owner_id:=pending.user_id;
+      device_id:=selected_device;
+      return next;
+      devices:=array_append(devices,selected_device);
+      exit when cardinality(devices)>=batch_size;
+    end if;
+  end loop;
+end $$;
+revoke all on function public.event_radar_dispatch_targets(text[],integer) from public,anon,authenticated;
+grant execute on function public.event_radar_dispatch_targets(text[],integer) to service_role;
+
+notify pgrst,'reload schema';
+
+-- KRW-XTZ is listed as 테조스 / Tezos by the official Bithumb spot market directory.
+insert into public.event_radar_assets(id,enabled,market_scope) values('xtz',true,'crypto') on conflict(id) do nothing;
+update public.event_radar_source_catalog set assets=array_append(assets,'xtz')
+ where id='bithumb_notices' and not ('xtz'=any(assets));
+
+create or replace function public.store_event_radar_before_foundation_supply(p_source text,p_item jsonb,p_seen timestamptz) returns text language plpgsql security invoker set search_path='' as $$
+begin
+ if p_source='binance_notices' and p_item ? 'plannedAssets' then
+  perform public.record_binance_announced_pairs(p_item,p_seen);
+ end if;
+ if p_source='binance_notices' and p_item->'facts'->>'status'='review' and exists(
+  select 1 from public.event_binance_announced_pairs p join public.event_radar_releases e on e.external_id=p.external_id and e.source_id=p_source
+  cross join lateral(select source_updated_at from public.event_radar_release_versions where event_id=e.id order by version desc limit 1) v
+  where p.external_id=p_item->>'externalId' and v.source_updated_at>=(p_item->>'updated')::timestamptz) then return 'unchanged'; end if;
+ -- A worker still using its older fixed allowlist cannot retract an event matched by the full directory.
+ if p_source='binance_notices' and not (p_item ? 'relatedListing') and coalesce((p_item->>'directoryVerified')::boolean,false)=false then
+  perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(p_item->>'externalId',3331));
+  if exists(select 1 from public.event_radar_releases e join public.event_radar_links l on l.event_id=e.id
+    where e.source_id=p_source and e.external_id=p_item->>'externalId' and l.asset_id like 'binance-%')
+   then return 'unchanged'; end if;
+ end if;
+ if p_source='binance_notices' and exists(select 1 from jsonb_array_elements_text(p_item->'assets') a
+  join public.event_binance_directory d on d.asset_id=a where d.conflict or (p_item->>'published')::timestamptz<d.created_at and d.asset_id like 'binance-%')
+ then raise exception 'unverified_binance_asset'; end if;
+ if p_source='binance_notices' and p_item->'facts'->>'status' in ('spot_listing','spot_pair_removal','delisting_notice') then
+  if exists(select 1 from jsonb_array_elements_text(p_item->'assets') a
+    join public.event_binance_directory d on d.asset_id=a and a like 'binance-%'
+    where exists(select 1 from (select jsonb_array_elements_text(p_item->'facts'->'noticeMarkets'->a) quote
+       union select p_item->'facts'->'chartQuotes'->>a) market where market.quote is not null and not(market.quote=any(d.quotes))
+       and not (p_item->'facts'->>'status'='spot_listing' and exists(select 1 from public.event_binance_announced_pairs p
+         where p.external_id=p_item->>'externalId' and p.asset_id=d.asset_id and p.quote=market.quote))))
+   then raise exception 'unverified_binance_pair'; end if;
+  if p_item->'facts' ? 'noticeProduct' and ((p_item->'facts'->>'noticeProduct'='bstocks'
+     and p_item->'facts'->>'status'='spot_listing' and jsonb_typeof(p_item->'facts'->'effectiveAt')='string'
+     and not exists(select 1 from jsonb_array_elements_text(p_item->'assets') a where not exists(
+       select 1 from public.event_binance_directory d where d.asset_id=a and translate(d.name,'（）','()') ~ '.+\(bStocks\)( - HK [0-9]{5})?$'))) is not true)
+   then raise exception 'unverified_binance_product'; end if;
+ end if;
+ return public.store_event_radar_before_binance_directory(p_source,p_item,p_seen);
+end $$;
+notify pgrst,'reload schema';
+
+-- 20261201003000_event_collector_sequence_privileges.sql
+-- Collector identity sequences inherit database-wide grants independently of their tables.
+revoke all privileges on sequence
+  public.event_radar_source_runs_id_seq, public.event_radar_observations_id_seq
+  from public, anon, authenticated, service_role;
+grant usage, select on sequence
+  public.event_radar_source_runs_id_seq, public.event_radar_observations_id_seq
+  to service_role;
+
+-- 20261201005000_event_notice_update_clock.sql
+-- Use the publisher clock on the exact release version selected for this device.
+create or replace function public.claim_event_radar_notice(p_owner uuid,p_token uuid,p_replay_event uuid default null)
+returns jsonb language plpgsql security definer set search_path='' as $$
+declare notice jsonb; facts jsonb; followup jsonb;
+begin
+  notice:=public.claim_event_radar_bound_notice(p_owner,p_token,p_replay_event);
+  if notice->>'source' in ('upbit_notices','binance_notices','bithumb_notices') then
+    select v.facts into facts from public.event_radar_notices n
+      join public.event_radar_release_versions v on (v.event_id,v.version)=(n.event_id,n.version)
+      where n.id=(notice->>'id')::uuid and n.user_id=p_owner;
+    if notice->>'change' in ('update','correction') and jsonb_typeof(facts->'noticeModifiedAt')='string' then
+      notice:=notice||jsonb_build_object('noticeModifiedAt',facts->>'noticeModifiedAt');
+    end if;
+    followup:=facts->'listingFollowup';
+    if notice->>'source'='binance_notices' and jsonb_typeof(followup)='object' then
+      notice:=notice||jsonb_build_object('tag',left(followup->>'title',120),'stage','listing_postponed','followupPublished',followup->>'publishedAt');
+    end if;
+  end if;
+  return notice;
+end $$;
+revoke all on function public.claim_event_radar_notice(uuid,uuid,uuid) from public,anon,authenticated;
+grant execute on function public.claim_event_radar_notice(uuid,uuid,uuid) to service_role;
+notify pgrst,'reload schema';
+
+-- 20261203010000_event_unified_access.sql
+-- A subscription in either market opens event monitoring. Original product scopes remain on the ledger.
+create function public.event_user_has_pro(p_owner uuid) returns boolean
+language sql stable security definer set search_path='' as $$
+ select public.exchange_user_has_coin_pro(p_owner) or public.event_user_has_stock_access(p_owner)
+$$;
+revoke all on function public.event_user_has_pro(uuid) from public, anon, authenticated;
+grant execute on function public.event_user_has_pro(uuid) to service_role;
+
+create or replace function public.set_event_radar_preferences(p_owner uuid,p_asset text,p_releases boolean,p_corrections boolean,p_minimum text,p_quiet_from integer,p_quiet_to integer,p_revision integer)
+returns text language plpgsql security definer set search_path='' as $$
+declare old_revision integer;
+begin
+  perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(p_owner::text,719));
+  if not exists(select 1 from public.event_watchlist w where w.user_id=p_owner and w.asset_id=p_asset)
+    or exists(select 1 from public.account_deletion_requests where user_id=p_owner and status in ('pending','processing','failed')) then return 'unavailable'; end if;
+  if (p_releases or p_corrections) and not public.event_user_has_pro(p_owner) then return 'forbidden'; end if;
+  select revision into old_revision from public.event_radar_alert_settings where user_id=p_owner and asset_id=p_asset;
+  if p_revision is distinct from coalesce(old_revision,0) then return 'conflict'; end if;
+  insert into public.event_radar_alert_settings as s (user_id,asset_id,releases,corrections,minimum,quiet_from,quiet_to)
+    values(p_owner,p_asset,p_releases,p_corrections,p_minimum,p_quiet_from,p_quiet_to)
+  on conflict(user_id,asset_id) do update set releases=excluded.releases,corrections=excluded.corrections,minimum=excluded.minimum,
+    quiet_from=excluded.quiet_from,quiet_to=excluded.quiet_to,changed_at=now(),revision=s.revision+1;
+  return 'ok';
+end $$;
+
+create or replace function public.set_event_radar_preferences_v2(p_owner uuid,p_asset text,p_releases boolean,p_corrections boolean,p_minimum text,p_quiet_from integer,p_quiet_to integer,p_revision integer,p_security boolean,p_incidents boolean)
+returns text language plpgsql security definer set search_path='' as $$
+declare result text;
+begin
+ if (p_security or p_incidents) and not public.event_user_has_pro(p_owner) then return 'forbidden'; end if;
+ result:=public.set_event_radar_preferences(p_owner,p_asset,p_releases,p_corrections,p_minimum,p_quiet_from,p_quiet_to,p_revision);
+ if result='ok' then update public.event_radar_alert_settings set security_advisories=p_security,exchange_incidents=p_incidents where user_id=p_owner and asset_id=p_asset; end if;
+ return result;
+end $$;
+
+create or replace function public.set_event_radar_preferences_v3(p_owner uuid,p_asset text,p_releases boolean,p_corrections boolean,p_minimum text,p_quiet_from integer,p_quiet_to integer,p_revision integer,p_security boolean,p_incidents boolean,p_factors boolean)
+returns text language plpgsql security definer set search_path='' as $$
+declare result text;
+begin
+ if p_factors and (p_asset not in ('atom','xrp') and not exists(select 1 from public.event_radar_source_catalog c where c.id in ('arb_vesting_releases','baby_unlocks','tia_unlocks','op_foundation_supply') and c.enabled and p_asset=any(c.assets)) or not public.event_user_has_pro(p_owner)) then return 'forbidden'; end if;
+ result:=public.set_event_radar_preferences_v2(p_owner,p_asset,p_releases,p_corrections,p_minimum,p_quiet_from,p_quiet_to,p_revision,p_security,p_incidents);
+ if result='ok' then update public.event_radar_alert_settings set factor_alerts=p_factors where user_id=p_owner and asset_id=p_asset; end if;
+ return result;
+end $$;
+
+create or replace function public.set_event_radar_preferences_v4(p_owner uuid,p_asset text,p_releases boolean,p_corrections boolean,p_minimum text,p_quiet_from integer,p_quiet_to integer,p_revision integer,p_security boolean,p_incidents boolean,p_factors boolean,p_bithumb boolean)
+returns text language plpgsql security definer set search_path='' as $$
+declare result text;
+begin
+ if p_bithumb and (not public.event_user_has_pro(p_owner) or not exists(
+   select 1 from public.event_radar_source_catalog where id='bithumb_notices' and enabled and p_asset=any(assets))) then return 'forbidden'; end if;
+ result:=public.set_event_radar_preferences_v3(p_owner,p_asset,p_releases,p_corrections,p_minimum,p_quiet_from,p_quiet_to,p_revision,p_security,p_incidents,p_factors);
+ if result='ok' then update public.event_radar_alert_settings set bithumb_alerts=p_bithumb where user_id=p_owner and asset_id=p_asset; end if;
+ return result;
+end $$;
+
+create or replace function public.set_event_radar_preferences_v5(p_owner uuid,p_asset text,p_releases boolean,p_corrections boolean,p_minimum text,p_quiet_from integer,p_quiet_to integer,p_revision integer,p_security boolean,p_incidents boolean,p_factors boolean,p_bithumb boolean,p_upbit boolean,p_binance boolean)
+returns text language plpgsql security definer set search_path='' as $$
+declare result text;
+begin
+ if (p_upbit or p_binance) and not public.event_user_has_pro(p_owner) then return 'forbidden'; end if;
+ if exists(select 1 from (values ('upbit_notices',p_upbit),('binance_notices',p_binance)) as v(id,opted) where opted and not exists(
+   select 1 from public.event_radar_source_catalog c where c.id=v.id and c.enabled and p_asset=any(c.assets))) then return 'forbidden'; end if;
+ result:=public.set_event_radar_preferences_v4(p_owner,p_asset,p_releases,p_corrections,p_minimum,p_quiet_from,p_quiet_to,p_revision,p_security,p_incidents,p_factors,p_bithumb);
+ if result='ok' then update public.event_radar_alert_settings set upbit_alerts=p_upbit,binance_alerts=p_binance where user_id=p_owner and asset_id=p_asset; end if;
+ return result;
+end $$;
+
+create or replace function public.set_event_stock_preferences(p_owner uuid,p_asset text,p_reports boolean,p_current boolean,p_amendments boolean,p_minimum text,p_quiet_from integer,p_quiet_to integer,p_revision integer,p_ownership boolean)
+returns text language plpgsql security definer set search_path='' as $$
+declare result text;
+begin
+ if p_ownership and (not public.event_user_has_pro(p_owner) or not exists(select 1 from public.event_radar_source_catalog where id='ownership_'||p_asset and enabled)) then return 'forbidden'; end if;
+ result:=public.set_event_filing_preferences(p_owner,p_asset,p_reports,p_current,p_amendments,p_minimum,p_quiet_from,p_quiet_to,p_revision);
+ if result='ok' and p_ownership is not null then
+   update public.event_radar_alert_settings set filing_ownership=p_ownership where user_id=p_owner and asset_id=p_asset;
+ end if;
+ return result;
+end $$;
+
+create or replace function public.set_event_filing_preferences(p_owner uuid,p_asset text,p_reports boolean,p_current boolean,p_amendments boolean,p_minimum text,p_quiet_from integer,p_quiet_to integer,p_revision integer)
+returns text language plpgsql security definer set search_path='' as $$
+declare prior int;
+begin
+ perform pg_advisory_xact_lock(hashtextextended(p_owner::text,719));
+ if not exists(select 1 from public.event_watchlist w join public.event_radar_assets a on a.id=w.asset_id and a.enabled and a.market_scope='stocks'
+   join public.event_radar_source_catalog c on c.id='filings_'||a.id and c.enabled where w.user_id=p_owner and w.asset_id=p_asset)
+   or exists(select 1 from public.account_deletion_requests d where d.user_id=p_owner and d.status in ('pending','processing','failed')) then return 'unavailable'; end if;
+ if (p_reports or p_current or p_amendments) and not public.event_user_has_pro(p_owner) then return 'forbidden'; end if;
+ select revision into prior from public.event_radar_alert_settings where user_id=p_owner and asset_id=p_asset;
+ if p_revision is distinct from coalesce(prior,0) then return 'conflict'; end if;
+ insert into public.event_radar_alert_settings as s(user_id,asset_id,releases,corrections,minimum,quiet_from,quiet_to,filing_reports,filing_current,filing_amendments)
+ values(p_owner,p_asset,false,false,p_minimum,p_quiet_from,p_quiet_to,p_reports,p_current,p_amendments)
+ on conflict(user_id,asset_id) do update set filing_reports=excluded.filing_reports,filing_current=excluded.filing_current,filing_amendments=excluded.filing_amendments,
+   minimum=excluded.minimum,quiet_from=excluded.quiet_from,quiet_to=excluded.quiet_to,changed_at=now(),revision=s.revision+1;
+ return 'ok';
+end $$;
+
+create or replace function public.set_event_watch_asset(p_user_id uuid, p_asset_id text, p_enabled boolean, p_limit integer)
+returns text language plpgsql security definer set search_path = '' as $$
+begin
+  if p_user_id is null or p_enabled is null or p_limit is null or p_limit < 1 then return 'invalid'; end if;
+  perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(p_user_id::text, 719));
+  if exists (select 1 from public.account_deletion_requests d where d.user_id = p_user_id and d.status in ('pending','processing','failed')) then
+    return 'deletion_pending';
+  end if;
+  if not p_enabled then
+    delete from public.event_watchlist where user_id = p_user_id and asset_id = p_asset_id;
+    return 'ok';
+  end if;
+  if not exists (select 1 from public.event_radar_assets where id = p_asset_id and enabled) then return 'unsupported'; end if;
+  if exists (select 1 from public.event_watchlist where user_id = p_user_id and asset_id = p_asset_id) then return 'ok'; end if;
+  if (select count(*) from public.event_watchlist where user_id=p_user_id) >=
+     (case when public.event_user_has_pro(p_user_id) then 10 else 2 end) then return 'limit'; end if;
+  insert into public.event_watchlist (user_id, asset_id) values (p_user_id, p_asset_id);
+  return 'ok';
+end
+$$;
+
+alter table public.event_watchlist add column focus_since timestamptz;
+create unique index event_watchlist_one_focus on public.event_watchlist(user_id) where focus_since is not null;
+
+create function public.set_event_focus(p_owner uuid,p_asset text,p_enabled boolean)
+returns text language plpgsql security definer set search_path='' as $$
+begin
+ perform pg_advisory_xact_lock(hashtextextended(p_owner::text,719));
+ if p_enabled is null or exists(select 1 from public.account_deletion_requests where user_id=p_owner and status in ('pending','processing','failed'))
+   or not exists(select 1 from public.event_watchlist w join public.event_radar_assets a on a.id=w.asset_id
+                 where w.user_id=p_owner and w.asset_id=p_asset and (a.enabled or not p_enabled)) then return 'unavailable'; end if;
+ if p_enabled then
+   update public.event_watchlist set focus_since=null where user_id=p_owner and asset_id<>p_asset and focus_since is not null;
+   update public.event_watchlist set focus_since=now() where user_id=p_owner and asset_id=p_asset and focus_since is null;
+ else
+   update public.event_watchlist set focus_since=null where user_id=p_owner and asset_id=p_asset;
+ end if;
+ return 'ok';
+end $$;
+revoke all on function public.set_event_focus(uuid,text,boolean) from public,anon,authenticated;
+grant execute on function public.set_event_focus(uuid,text,boolean) to service_role;
+
+create or replace view public.event_radar_coin_eligible with (security_invoker=true) as
+ select s.user_id,s.asset_id,s.changed_at,e.source_id,r.event_id,r.version,r.tag,jsonb_set(r.facts,'{importance}',to_jsonb((case when r.facts->>'kind'='incident' and r.facts->'timeline'->-1 ? 'highAssets' and not ((r.facts->'timeline'->-1->'highAssets') ? s.asset_id) then 'normal' else r.facts->>'importance' end)::text)) as facts,r.change_kind,r.published_at,r.live_observation,
+ case when r.change_kind='first' then r.published_at else coalesce(r.source_event_at,r.source_updated_at) end as effective_at
+ from public.event_radar_alert_settings s join public.event_radar_assets a on a.id=s.asset_id and a.enabled
+ join public.event_radar_links l on l.asset_id=s.asset_id join public.event_radar_releases e on e.id=l.event_id
+ join public.event_radar_source_catalog c on c.id=e.source_id and c.enabled
+ join public.event_radar_release_versions r on r.event_id=e.id
+ where (s.minimum='normal' or (case when r.facts->>'kind'='incident' and r.facts->'timeline'->-1 ? 'highAssets' and not ((r.facts->'timeline'->-1->'highAssets') ? s.asset_id) then 'normal' else r.facts->>'importance' end)='high' or r.change_kind in ('update','correction','tag_changed') and exists(select 1 from public.event_radar_inbox prev where prev.user_id=s.user_id and prev.event_id=r.event_id and prev.asset_id=s.asset_id and prev.version<r.version and not prev.replay))
+ and case r.facts->>'kind' when 'release' then (s.releases and r.change_kind='first' or s.corrections and r.change_kind='tag_changed')
+ when 'factor' then (r.facts->>'factor'='exchange_notice' and (case e.source_id when 'upbit_notices' then s.upbit_alerts when 'binance_notices' then s.binance_alerts when 'bithumb_notices' then s.bithumb_alerts else false end) and r.facts->>'status'<>'review' and r.change_kind in ('first','update','correction')) or s.factor_alerts and ((r.facts->>'factor'='escrow' and r.facts->>'status' in ('executed','cancelled')) or (e.source_id='arb_vesting_releases' and s.asset_id='arb' and r.facts->>'status'='executed') or r.facts->>'factor'='governance' or e.source_id in ('baby_unlocks','tia_unlocks','op_foundation_supply') and r.facts->>'status' in ('plan','unavailable') and s.asset_id=any(c.assets)) and r.change_kind in ('first','update','correction')
+ when 'advisory' then s.security_advisories and (r.change_kind in ('first','update') or s.corrections and r.change_kind='correction')
+ when 'incident' then s.exchange_incidents and (r.facts->'timeline'->-1->'assets') ? s.asset_id and (r.change_kind in ('first','update') or s.corrections and r.change_kind='correction') else false end
+ and (s.quiet_from is null or (s.quiet_from<s.quiet_to and extract(hour from now() at time zone 'Asia/Seoul') not between s.quiet_from and s.quiet_to-1)
+ or (s.quiet_from>s.quiet_to and extract(hour from now() at time zone 'Asia/Seoul') between s.quiet_to and s.quiet_from-1))
+ and not exists(select 1 from public.event_radar_release_versions n where n.event_id=r.event_id and n.version>r.version and n.change_kind<>'metadata')
+ and not exists(select 1 from public.account_deletion_requests d where d.user_id=s.user_id and d.status in ('pending','processing','failed'))
+ and public.event_user_has_pro(s.user_id);
+
+create or replace view public.event_radar_before_binance_eligible with (security_invoker=true) as
+ select q.*,'crypto'::text as device_market,'crypto'::text as budget_market from public.event_radar_coin_eligible q
+ where q.source_id<>'upbit_notices' or not exists(select 1 from public.event_upbit_directory d where d.asset_id=q.asset_id and d.conflict)
+ union all
+ select s.user_id,s.asset_id,s.changed_at,e.source_id,r.event_id,r.version,r.tag,r.facts,r.change_kind,r.published_at,r.live_observation,r.published_at,
+   'stocks'::text,'global'::text
+ from public.event_radar_alert_settings s join public.event_radar_assets a on a.id=s.asset_id and a.enabled and a.market_scope='stocks'
+ join public.event_radar_releases e on e.asset_id=a.id and e.source_id in ('filings_'||a.id,'ownership_'||a.id)
+ join public.event_radar_source_catalog c on c.id=e.source_id and c.enabled
+ join public.event_radar_release_versions r on r.event_id=e.id and r.version=1 and r.facts->>'kind'='filing'
+ where (case when e.source_id='ownership_'||a.id then s.filing_ownership when right(r.tag,2)='/A' then s.filing_amendments when r.tag in ('8-K','6-K') then s.filing_current else s.filing_reports end)
+   and (s.minimum='normal' or r.facts->>'importance'='high')
+   and (s.quiet_from is null or (s.quiet_from<s.quiet_to and extract(hour from now() at time zone 'Asia/Seoul') not between s.quiet_from and s.quiet_to-1)
+     or (s.quiet_from>s.quiet_to and extract(hour from now() at time zone 'Asia/Seoul') between s.quiet_to and s.quiet_from-1))
+   and not exists(select 1 from public.account_deletion_requests d where d.user_id=s.user_id and d.status in ('pending','processing','failed'))
+   and public.event_user_has_pro(s.user_id);
+
+-- Focus delivery is opt-in. Only high verified events and corrections to the same event qualify.
+create view public.event_radar_focus_eligible with (security_invoker=true) as
+ select w.user_id,w.asset_id,w.focus_since as changed_at,e.source_id,r.event_id,r.version,r.tag,r.facts,r.change_kind,r.published_at,r.live_observation,
+   case when r.change_kind='first' then r.published_at else coalesce(r.source_event_at,r.source_updated_at) end as effective_at,
+   a.market_scope as device_market,case when a.market_scope='stocks' then 'global' else 'crypto' end as budget_market
+ from public.event_watchlist w
+ join public.event_radar_assets a on a.id=w.asset_id and a.enabled
+ join public.event_radar_releases e on
+   (a.market_scope='stocks' and e.asset_id=a.id and e.source_id='filings_'||a.id)
+   or (a.market_scope='crypto' and exists(select 1 from public.event_radar_links l where l.event_id=e.id and l.asset_id=a.id))
+ join public.event_radar_source_catalog c on c.id=e.source_id and c.enabled
+ join public.event_radar_release_versions r on r.event_id=e.id
+ left join public.event_radar_alert_settings s on s.user_id=w.user_id and s.asset_id=w.asset_id
+ where w.focus_since is not null and coalesce(r.facts->>'status','') not in ('review','unrelated')
+   and not exists(select 1 from public.account_deletion_requests d where d.user_id=w.user_id and d.status in ('pending','processing','failed'))
+   and not exists(select 1 from public.event_upbit_directory d where d.asset_id=w.asset_id and d.conflict)
+   and not exists(select 1 from public.event_binance_directory d where d.asset_id=w.asset_id and d.conflict)
+   and (s.quiet_from is null or case when s.quiet_from<s.quiet_to then extract(hour from now() at time zone 'Asia/Seoul') not between s.quiet_from and s.quiet_to-1
+        else extract(hour from now() at time zone 'Asia/Seoul') between s.quiet_to and s.quiet_from-1 end)
+   and ((r.change_kind in ('first','update') and r.facts->>'importance'='high'
+         and case r.facts->>'kind' when 'incident' then (r.facts->'timeline'->-1->'highAssets') ? w.asset_id
+          when 'factor' then r.facts->>'factor'='exchange_notice' and (r.facts->'noticeAssets') ? w.asset_id
+          when 'filing' then a.market_scope='stocks'
+          when 'advisory' then e.source_id='geth_security' and w.asset_id='eth' else false end)
+     or (r.change_kind='correction' and exists(select 1 from public.event_radar_inbox b where b.user_id=w.user_id
+           and b.asset_id=w.asset_id and b.event_id=e.id and b.version<r.version and not b.replay and b.delivered_at>=w.focus_since)));
+revoke all on public.event_radar_focus_eligible from public,anon,authenticated;
+grant select on public.event_radar_focus_eligible to service_role;
+
+create or replace view public.event_radar_eligible with (security_invoker=true) as
+ select e.* from public.event_radar_before_binance_eligible e
+ where e.source_id<>'binance_notices' or not exists(select 1 from public.event_binance_directory d where d.asset_id=e.asset_id and d.conflict)
+ union all
+ select f.* from public.event_radar_focus_eligible f;
+
+create or replace function public.deliver_event_radar_inbox(p_sources text[],p_owner uuid default null,p_replay uuid default null)
+returns int language plpgsql security definer set search_path='' as $$
+declare item record; inserted int:=0; budget_day date:=(now() at time zone 'Asia/Seoul')::date; critical boolean; followup boolean; can_push boolean; new_id uuid;
+begin
+ if p_replay is not null and p_owner is null then raise exception 'replay_requires_owner'; end if;
+ for item in select distinct on(q.user_id,q.event_id) q.* from public.event_radar_eligible q
+ where q.source_id=any(p_sources) and (p_owner is null or q.user_id=p_owner) and
+ (q.event_id=p_replay or p_replay is null and q.live_observation and q.effective_at between greatest(q.changed_at,now()-interval '1 hour') and now())
+ and not exists(select 1 from public.event_radar_inbox b where b.user_id=q.user_id and b.event_id=q.event_id and b.version=q.version and b.replay=(p_replay is not null))
+ and (exists(select 1 from public.event_radar_inbox prev where prev.user_id=q.user_id and prev.event_id=q.event_id and prev.version<q.version and prev.replay=(p_replay is not null)) or not exists(select 1 from public.news_alert_budgets b where b.user_id=q.user_id and b.market=q.budget_market and b.budget_date=budget_day and
+ (b.ordinary_count+b.critical_count>=3 or case when q.facts->>'importance'='high' then b.critical_count>=1 else b.ordinary_count>=2 or b.last_ordinary_claimed_at>now()-interval '6 hours' end)))
+ order by q.user_id,q.event_id,(q.facts->>'importance'='high') desc,q.effective_at desc,q.asset_id limit 250
+ loop
+   perform pg_advisory_xact_lock(hashtextextended(item.user_id::text,719));
+   if not exists(select 1 from public.event_radar_eligible q where q.user_id=item.user_id and q.event_id=item.event_id and q.version=item.version and q.asset_id=item.asset_id and q.changed_at=item.changed_at) then continue; end if;
+   critical:=item.facts->>'importance'='high';
+   insert into public.news_alert_budgets(user_id,market,budget_date) values(item.user_id,item.budget_market,budget_day) on conflict do nothing;
+   perform 1 from public.news_alert_budgets where user_id=item.user_id and market=item.budget_market and budget_date=budget_day for update;
+   can_push:=exists(select 1 from public.news_alert_budgets where user_id=item.user_id and market=item.budget_market and budget_date=budget_day and ordinary_count+critical_count<3 and
+     (critical and critical_count<1 or not critical and ordinary_count<2 and (last_ordinary_claimed_at is null or last_ordinary_claimed_at<=now()-interval '6 hours')));
+   if not can_push and not exists(select 1 from public.event_radar_inbox prev where prev.user_id=item.user_id and prev.event_id=item.event_id and prev.version<item.version and prev.replay=(p_replay is not null)) then continue; end if;
+   followup:=item.change_kind='correction' and exists(select 1 from public.event_radar_inbox b
+     where b.user_id=item.user_id and b.event_id=item.event_id and b.asset_id=item.asset_id and b.version<item.version
+       and b.push_eligible and b.replay=(p_replay is not null));
+   insert into public.event_radar_inbox(user_id,event_id,version,asset_id,replay,push_eligible) values(item.user_id,item.event_id,item.version,item.asset_id,p_replay is not null,can_push or followup) on conflict do nothing returning id into new_id;
+   if found then
+     inserted:=inserted+1;
+     if can_push then update public.news_alert_budgets set ordinary_count=ordinary_count+case when critical then 0 else 1 end,
+     critical_count=critical_count+case when critical then 1 else 0 end,last_ordinary_claimed_at=case when critical then last_ordinary_claimed_at else now() end,
+     last_critical_claimed_at=case when critical then now() else last_critical_claimed_at end,updated_at=now() where user_id=item.user_id and market=item.budget_market and budget_date=budget_day;
+     end if;
+   end if;
+ end loop;
+ return inserted;
+end $$;
+
+notify pgrst,'reload schema';

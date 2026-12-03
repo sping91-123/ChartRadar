@@ -39,6 +39,7 @@ import {
   type NewsImpactEventRow,
   type NewsReactionRow
 } from "@/lib/server/news/newsImpactStore";
+import { fomcPolicyAssessmentFingerprint, parseFomcPolicyAssessment } from "@/lib/fomcPolicyAssessment";
 import { fetchOfficialNewsSources } from "@/lib/server/news/officialSourceAdapters";
 import { deterministicOfficialPresentation, officialEventPresentation } from "@/lib/server/news/officialFactSummary";
 import { syncCftcPositioningObservations } from "@/lib/server/news/cftcPositioning";
@@ -145,7 +146,7 @@ async function ensureDetectedReaction(event: NewsImpactEventRow, target: "btc" |
   const nextCheckAt = nextNewsImpactCheckAt(baselineAt, "detected");
   const anchorCopy = event.macro_event_id || reactionAnchorPolicy === "occurred_at"
     ? "공식 공개 시각 뒤"
-    : "ChartRadar가 확인한 뒤";
+    : "차트 레이더가 확인한 뒤";
   const detectedSummary = event.version > 1
     ? `공식 발표 내용이 수정되어 ${anchorCopy} 15분 시장 반응을 다시 확인 중입니다.`
     : `공식 발표를 확인했습니다. ${anchorCopy} 15분 시장 반응을 확인 중입니다.`;
@@ -200,7 +201,13 @@ async function evaluateCryptoReaction(
     return null;
   }
   const classified = classifyCryptoNewsReaction(before, after);
-  const nextCondition = after ? {
+  const comparable = Boolean(
+    before &&
+    after &&
+    before.engineVersion === after.engineVersion &&
+    classified.classification !== "insufficient_data"
+  );
+  const nextCondition = comparable && after ? {
     label: after.summary.primaryCondition.label,
     timeframe: after.summary.primaryCondition.timeframe,
     kind: after.summary.primaryCondition.kind,
@@ -359,6 +366,7 @@ export async function runNewsImpactSync(now = new Date()): Promise<NewsImpactSyn
         if (storedItem.duplicate) duplicateCount += 1;
         else acceptedCount += 1;
         const deterministicPresentation = deterministicOfficialPresentation(item);
+        const fomcPolicyAssessment = parseFomcPolicyAssessment(item.structuredPayload.fomcPolicyAssessment);
         const storedEvents: Array<Awaited<ReturnType<typeof upsertNewsImpactEvent>>> = [];
         for (const market of item.markets) {
           const storedEvent = await upsertNewsImpactEvent({
@@ -387,7 +395,11 @@ export async function runNewsImpactSync(now = new Date()): Promise<NewsImpactSyn
               reaction_anchor_policy: item.structuredPayload.reactionAnchorPolicy ?? (
                 typeof item.structuredPayload.macroEventId === "string" ? "occurred_at" : "first_seen"
               ),
-              time_label: item.structuredPayload.timeLabel ?? null
+              time_label: item.structuredPayload.timeLabel ?? null,
+              ...(fomcPolicyAssessment ? {
+                fomc_policy_assessment: fomcPolicyAssessment,
+                fomc_policy_fingerprint: fomcPolicyAssessmentFingerprint(fomcPolicyAssessment)
+              } : {})
             }
           });
           storedEvents.push(storedEvent);

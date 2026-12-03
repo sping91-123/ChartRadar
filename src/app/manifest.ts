@@ -6,9 +6,9 @@ const icon = "/brand/chart-radar-icon.png";
 export default function manifest(): MetadataRoute.Manifest {
   return {
     id: "/",
-    name: "Chart Radar",
-    short_name: "Chart Radar",
-    description: "코인과 글로벌 시장의 차트 흐름을 빠르게 감지하는 분석 레이더입니다.",
+    name: "차트 레이더",
+    short_name: "차트 레이더",
+    description: "관심 종목의 사건과 공시, 알림, 가격 흐름을 추적합니다.",
     start_url: "/?source=pwa",
     scope: "/",
     display: "standalone",
@@ -18,34 +18,9 @@ export default function manifest(): MetadataRoute.Manifest {
     categories: ["finance", "productivity", "education"],
     lang: "ko-KR",
     shortcuts: [
-      {
-        name: "Coin Radar",
-        short_name: "Coin",
-        description: "BTC와 ETH 시장 레이더를 바로 엽니다.",
-        url: "/crypto/home?source=pwa-shortcut",
-        icons: [{ src: icon, sizes: "1024x1024", type: "image/png" }]
-      },
-      {
-        name: "Altcoin Radar",
-        short_name: "Altcoin",
-        description: "알트코인 감지 목록을 바로 확인합니다.",
-        url: "/crypto/perpetual/alts?source=pwa-shortcut",
-        icons: [{ src: icon, sizes: "1024x1024", type: "image/png" }]
-      },
-      {
-        name: "Global Radar",
-        short_name: "Global",
-        description: "글로벌 시장 레이더를 바로 엽니다.",
-        url: "/global?source=pwa-shortcut",
-        icons: [{ src: icon, sizes: "1024x1024", type: "image/png" }]
-      },
-      {
-        name: "Radar News",
-        short_name: "News",
-        description: "오늘 시장 이슈와 매크로 체크를 바로 확인합니다.",
-        url: "/crypto/news?source=pwa-shortcut",
-        icons: [{ src: icon, sizes: "1024x1024", type: "image/png" }]
-      }
+      {name: "사건 피드",url:"/"},
+      {name: "관심 종목",url:"/?view=assets"},
+      {name: "알림함",url:"/?view=alerts"}
     ],
     icons: [
       { src: icon, sizes: "1024x1024", type: "image/png", purpose: "any" },

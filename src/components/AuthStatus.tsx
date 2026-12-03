@@ -23,6 +23,7 @@ function getAccountLabel(user: AuthUser, displayName?: string | null) {
 
 export function AuthStatus({ variant = "default" }: { variant?: "default" | "compact" } = {}) {
   const { user, profile, isLoading, signOut } = useSupabaseAuth();
+  const [logoutError,setLogoutError]=useState(false);
   const [loginHref, setLoginHref] = useState("/login");
 
   useEffect(() => {
@@ -101,8 +102,8 @@ export function AuthStatus({ variant = "default" }: { variant?: "default" | "com
       <button
         type="button"
         onClick={() => {
-          signOut();
-          window.location.reload();
+          setLogoutError(false);
+          void signOut().then(()=>window.location.reload()).catch(()=>setLogoutError(true));
         }}
         className="inline-flex items-center gap-1.5 px-0 py-1 text-xs font-semibold text-signal-success hover:text-emerald-200"
         title={`${name} 로그아웃`}
@@ -110,6 +111,7 @@ export function AuthStatus({ variant = "default" }: { variant?: "default" | "com
         <LogOut size={13} aria-hidden />
         {name.length > 8 ? `${name.slice(0, 8)}...` : name}
       </button>
+      {logoutError && <span role="alert" className="text-xs">기기 알림 연결을 해제하려면 네트워크를 확인하고 다시 시도해 주세요.</span>}
     </div>
   );
 }

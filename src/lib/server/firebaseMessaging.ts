@@ -12,8 +12,10 @@ interface FcmMessageParams {
   title: string;
   body: string;
   data?: Record<string, string>;
+  dataOnly?: boolean;
   channelId?: string;
   tag?: string;
+  ttlSeconds?: number;
 }
 
 let cachedAccessToken: { value: string; expiresAt: number } | null = null;
@@ -61,9 +63,8 @@ export function isFirebaseMessagingConfigured() {
   return Boolean(getFirebaseServiceAccount());
 }
 
-async function requestFirebaseAccessToken() {
+async function requestFirebaseAccessToken(serviceAccount = getFirebaseServiceAccount(), cache = true) {
   const now = Math.floor(Date.now() / 1000);
-  const serviceAccount = getFirebaseServiceAccount();
   if (!serviceAccount) throw new Error("Firebase 서비스 계정 환경변수가 설정되지 않았습니다.");
 
   const header = base64Url(JSON.stringify({ alg: "RS256", typ: "JWT" }));
@@ -95,11 +96,11 @@ async function requestFirebaseAccessToken() {
   const payload = (await response.json()) as { access_token?: string; expires_in?: number };
   if (!payload.access_token) throw new Error("Firebase access token 응답이 올바르지 않습니다.");
 
-  cachedAccessToken = {
+  if (cache) cachedAccessToken = {
     value: payload.access_token,
     expiresAt: now + (payload.expires_in ?? 3600)
   };
-  return cachedAccessToken.value;
+  return payload.access_token;
 }
 
 async function getFirebaseAccessToken() {
@@ -113,11 +114,45 @@ async function getFirebaseAccessToken() {
   return accessTokenRequest;
 }
 
-export async function sendFcmMessage(params: FcmMessageParams) {
-  const serviceAccount = getFirebaseServiceAccount();
+export function fcmPayload(params: FcmMessageParams) {
+  const notification = { title: params.title, body: params.body };
+  return {
+    message: {
+      token: params.token,
+      ...(params.dataOnly ? {} : { notification }),
+      data: params.dataOnly ? { ...params.data, ...notification } : params.data ?? {},
+      android: {
+        priority: "HIGH",
+        ...(params.ttlSeconds !== undefined ? { ttl: `${Math.max(0, Math.min(86400, Math.floor(params.ttlSeconds)))}s` } : {}),
+        ...(params.dataOnly ? {} : {
+          notification: {
+            channel_id: params.channelId ?? "radar-alerts",
+            icon: "ic_stat_chart_radar",
+            color: "#0284c7",
+            click_action: "OPEN_ALERTS",
+            ...(params.tag ? { tag: params.tag } : {})
+          }
+        })
+      }
+    }
+  };
+}
+
+export function fcmRetrySeconds(retryAfter:string|null,now=Date.now()) {
+  const seconds=retryAfter && /^\d+$/.test(retryAfter)?Number(retryAfter):Math.ceil((Date.parse(retryAfter??"")-now)/1000);
+  return Number.isFinite(seconds)?Math.max(0,seconds):60;
+}
+
+export async function sendFcmMessage(params: FcmMessageParams, dedicatedAccount?: Required<FirebaseServiceAccount>) {
+  const serviceAccount = dedicatedAccount ?? getFirebaseServiceAccount();
   if (!serviceAccount) throw new Error("Firebase 서비스 계정 환경변수가 설정되지 않았습니다.");
 
-  const accessToken = await getFirebaseAccessToken();
+  let accessToken: string;
+  try { accessToken = dedicatedAccount ? await requestFirebaseAccessToken(dedicatedAccount, false) : await getFirebaseAccessToken(); }
+  catch {
+    console.warn("[fcm] authorization unavailable", { code: "AUTH_UNAVAILABLE" });
+    throw new Error("FCM authorization unavailable");
+  }
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), FIREBASE_REQUEST_TIMEOUT_MS);
   let response: Response;
@@ -128,36 +163,33 @@ export async function sendFcmMessage(params: FcmMessageParams) {
         Authorization: `Bearer ${accessToken}`,
         "Content-Type": "application/json"
       },
-      body: JSON.stringify({
-        message: {
-          token: params.token,
-          notification: {
-            title: params.title,
-            body: params.body
-          },
-          data: params.data ?? {},
-          android: {
-            priority: "HIGH",
-            notification: {
-              channel_id: params.channelId ?? "radar-alerts",
-              icon: "ic_stat_chart_radar",
-              color: "#0284c7",
-              click_action: "OPEN_ALERTS",
-              ...(params.tag ? { tag: params.tag } : {})
-            }
-          }
-        }
-      }),
+      body: JSON.stringify(fcmPayload(params)),
       cache: "no-store",
       signal: controller.signal
     });
+  } catch {
+    const code = controller.signal.aborted ? "REQUEST_TIMEOUT" : "TRANSPORT_ERROR";
+    console.warn("[fcm] transport failed", { code });
+    throw new Error("FCM " + code);
   } finally {
     clearTimeout(timeout);
   }
 
   if (!response.ok) {
     const text = await response.text();
-    throw new Error(text || "FCM 발송에 실패했습니다.");
+    // Provider responses may contain identifiers. Log only fixed error codes, never raw text or tokens.
+    const allowedCodes = new Set(["UNREGISTERED", "INVALID_ARGUMENT", "SENDER_ID_MISMATCH", "QUOTA_EXCEEDED", "UNAVAILABLE", "INTERNAL", "THIRD_PARTY_AUTH_ERROR", "UNAUTHENTICATED", "PERMISSION_DENIED", "NOT_FOUND", "RESOURCE_EXHAUSTED"]);
+    let code = "UNKNOWN";
+    try {
+      const error = (JSON.parse(text) as { error?: { status?: string; details?: Array<{ errorCode?: string }> } }).error;
+      const providerCode = error?.details?.find(detail => allowedCodes.has(detail.errorCode ?? ""))?.errorCode;
+      code = providerCode ?? (allowedCodes.has(error?.status ?? "") ? error!.status! : "UNKNOWN");
+    } catch { /* Keep malformed or unrecognized provider text out of logs. */ }
+    console.warn("[fcm] delivery rejected", { httpStatus: response.status, code });
+    const retrySeconds=fcmRetrySeconds(response.headers.get("retry-after"));
+    throw Object.assign(new Error("FCM HTTP " + response.status + " " + code), {
+      httpStatus:response.status, providerCode:code, retrySeconds
+    });
   }
 
   return (await response.json()) as { name?: string };

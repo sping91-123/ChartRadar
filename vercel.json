@@ -19,17 +19,42 @@
     "src/app/api/crypto/perpetual/monitors/route.ts": {
       "regions": ["sin1"]
     },
+    "src/app/api/crypto/perpetual/monitors/[id]/route.ts": {
+      "regions": ["sin1"]
+    },
     "src/app/api/push-cron/route.ts": {
+      "regions": ["sin1"],
+      "maxDuration": 240
+    },
+    "src/app/api/rapid-move-cron/route.ts": {
+      "regions": ["sin1"]
+    },
+    "src/app/api/crypto/decision-workspace/route.ts": {
       "regions": ["sin1"]
     },
     "src/app/api/macro-sync/route.ts": {
       "regions": ["icn1"]
     },
     "src/app/api/news-sync/route.ts": {
+      "regions": ["sin1"],
+      "maxDuration": 240
+    },
+    "src/app/api/exchange-connections/route.ts": {
       "regions": ["sin1"]
+    },
+    "src/app/api/exchange-connections/[id]/sync/route.ts": {
+      "regions": ["sin1"]
+    },
+    "src/app/api/exchange-sync/route.ts": {
+      "regions": ["sin1"],
+      "maxDuration": 240
     }
   },
   "crons": [
+    {
+      "path": "/api/rapid-move-cron",
+      "schedule": "* * * * *"
+    },
     {
       "path": "/api/push-cron",
       "schedule": "*/5 * * * *"
@@ -45,6 +70,10 @@
     {
       "path": "/api/account-deletions/process",
       "schedule": "17 * * * *"
+    },
+    {
+      "path": "/api/exchange-sync",
+      "schedule": "*/5 * * * *"
     }
   ]
 }

@@ -1,6 +1,7 @@
 import type { DecisionState, PerpetualDecisionSnapshot } from "@/lib/perpetualDecisionSnapshot";
 import type { Candle } from "@/lib/marketAnalysis";
 import type { CftcPositioningBrief } from "@/lib/cftcPositioning";
+import type { FomcPolicyAssessment } from "@/lib/fomcPolicyAssessment";
 
 export type NewsMarket = "crypto" | "global";
 export type NewsImpactStage = "detected" | "provisional_15m" | "final_60m";
@@ -87,6 +88,7 @@ export interface NewsImpactEvent {
   sourceCount: number;
   macroEventKey?: string;
   reactionEligibility?: "eligible" | "context_only";
+  fomcPolicyAssessment?: FomcPolicyAssessment;
   reaction: NewsImpactReaction | null;
   pro?: {
     sources: NewsSourceReference[];
@@ -213,11 +215,17 @@ function directionForState(state: DecisionState) {
 
 function structureSignal(before: PerpetualDecisionSnapshot, after: PerpetualDecisionSnapshot, direction: number) {
   if (!before.pro || !after.pro || direction === 0) return 0;
-  const beforeScore = before.pro.multiTimeframeEvidence.reduce((sum, evidence) => sum + evidence.score, 0);
-  const afterScore = after.pro.multiTimeframeEvidence.reduce((sum, evidence) => sum + evidence.score, 0);
+  const normalizedScore = (snapshot: PerpetualDecisionSnapshot) => {
+    const consensus = snapshot.summary.analysisConsensus?.normalizedScore;
+    if (typeof consensus === "number" && Number.isFinite(consensus)) return consensus;
+    const evidence = snapshot.pro?.multiTimeframeEvidence ?? [];
+    return evidence.length ? evidence.reduce((sum, item) => sum + item.score, 0) / evidence.length : 0;
+  };
+  const beforeScore = normalizedScore(before);
+  const afterScore = normalizedScore(after);
   const deltaTowardState = (afterScore - beforeScore) * direction;
-  if (deltaTowardState >= 0.75) return 1;
-  if (deltaTowardState <= -0.75) return -1;
+  if (deltaTowardState >= 0.15) return 1;
+  if (deltaTowardState <= -0.15) return -1;
   return 0;
 }
 
@@ -447,6 +455,8 @@ export function nextNewsImpactStage(stage: NewsImpactStage): Exclude<NewsImpactS
 }
 
 export function serializeBasicNewsImpactEvent(event: NewsImpactEvent): NewsImpactEvent {
+  // 공식 문서만으로 만든 FOMC 해석은 공개 매크로 일정과 같은 Basic 정보입니다.
+  // Pro 경계는 원시 정책 문서가 아니라 정확한 시점의 반응 지표·스냅샷·이력입니다.
   const { pro: _pro, ...basic } = event;
   if (!basic.reaction) return basic;
   const {

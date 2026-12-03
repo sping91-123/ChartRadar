@@ -1,6 +1,7 @@
 import { isCryptoMajorPushSymbol as isCryptoMajor } from "@/lib/server/push/eligibility";
 import type { PushAlertEvent } from "@/lib/server/push/types";
 import type { RecentPushAlertEventRow } from "@/lib/server/push/duplicateGuard";
+import { liquidationChange } from "@/lib/server/push/liquidationChange";
 
 const cryptoAltMarketScoutCooldownMinutes = 360;
 const setupSymbolCooldownMinutes = 120;
@@ -10,7 +11,7 @@ const macroReminderDailyLimit = 3;
 
 export interface CooldownDecision {
   blocked: boolean;
-  reason: "symbol_cooldown" | "market_scout_limit" | "macro_daily_limit" | null;
+  reason: "symbol_cooldown" | "market_scout_limit" | "macro_daily_limit" | "unchanged_pressure" | "same_release" | null;
   minutes: number;
 }
 
@@ -58,12 +59,29 @@ function cooldownMinutesForEvent(event: PushAlertEvent) {
 
 export function cooldownDecisionForEvent(recentRows: RecentPushAlertEventRow[], event: PushAlertEvent): CooldownDecision {
   if (event.ruleId === "macro-event-reminder") {
+    // A release can arrive from multiple sources with different labels or ISO
+    // offsets. Compare its instant, including records made before grouping.
+    const releaseMinute = Math.floor(Date.parse(event.data.releaseAt ?? "") / 60000);
+    const sameRelease = Number.isFinite(releaseMinute) && recentRows.some((row) =>
+      row.rule_id === "macro-event-reminder" &&
+      Math.floor(Date.parse(recentPayloadValue(row, "releaseAt") ?? "") / 60000) === releaseMinute
+    );
+    if (sameRelease) return { blocked: true, reason: "same_release", minutes: 24 * 60 };
     const recentMacroCount = recentRows.filter((row) => (
       row.rule_id === "macro-event-reminder" && recentEventAgeMinutes(row) < 24 * 60
     )).length;
     if (recentMacroCount >= macroReminderDailyLimit) {
       return { blocked: true, reason: "macro_daily_limit", minutes: 24 * 60 };
     }
+  }
+  if (event.ruleId === "liquidation-pressure") {
+    const change = liquidationChange(recentRows, event);
+    if (change.reason === "unchanged") return { blocked: true, reason: "unchanged_pressure", minutes: 0 };
+    // A confirmed change of risk direction must not be hidden by the old 3-hour timer.
+    const minutes = change.reason === "direction_confirmed" ? 180 : change.reason === "increase" ? 60 : 15;
+    if (change.previousAt && Date.now() - Date.parse(change.previousAt) < minutes * 60000)
+      return { blocked: true, reason: "symbol_cooldown", minutes };
+    return { blocked: false, reason: null, minutes: 0 };
   }
   const symbolCooldownMinutes = cooldownMinutesForEvent(event);
   if (symbolCooldownMinutes > 0) {

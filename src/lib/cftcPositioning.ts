@@ -37,8 +37,9 @@ const contractCodes: Record<PerpetualAsset, string> = {
 
 function finiteInteger(value: unknown) {
   if (typeof value !== "string" && typeof value !== "number") return null;
+  if (typeof value === "string" && !/^-?\d+$/.test(value.trim())) return null;
   const parsed = Number(value);
-  return Number.isFinite(parsed) ? Math.round(parsed) : null;
+  return Number.isSafeInteger(parsed) ? parsed : null;
 }
 
 export function cftcContractCode(asset: PerpetualAsset) {
@@ -59,6 +60,7 @@ export function normalizeCftcPositioning(
     return null;
   }
   const openInterest = finiteInteger(row.open_interest_all);
+  if (openInterest === null || openInterest < 0) return null;
   const openInterestWeeklyChange = finiteInteger(row.change_in_open_interest_all);
   const assetLong = finiteInteger(row.asset_mgr_positions_long);
   const assetShort = finiteInteger(row.asset_mgr_positions_short);

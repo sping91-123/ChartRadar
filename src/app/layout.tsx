@@ -1,9 +1,6 @@
 // 전역 메타데이터와 테마 초기화를 담당하는 루트 레이아웃.
 import type { Metadata, Viewport } from "next";
-import { AuthHashRescue } from "@/components/AuthHashRescue";
-import { PwaInstallPrompt } from "@/components/PwaInstallPrompt";
-import { RadarAlertMonitor } from "@/components/RadarAlertMonitor";
-import { SystemBarsThemeSync } from "@/components/SystemBarsThemeSync";
+import { AppShell } from "@/components/AppShell";
 import { getSiteUrlWithLocalFallback } from "@/lib/siteUrl";
 import "./globals.css";
 
@@ -14,11 +11,11 @@ export const metadata: Metadata = {
   metadataBase: new URL(siteUrl),
   manifest: "/manifest.webmanifest",
   title: {
-    default: "Chart Radar",
-    template: "%s | Chart Radar"
+    default: "차트 레이더",
+    template: "%s | 차트 레이더"
   },
-  description: "코인과 글로벌 시장의 차트 구조, 기술지표, 시장 이슈를 빠르게 확인하는 분석 레이더",
-  applicationName: "Chart Radar",
+  description: "관심 종목의 공식 발표와 정정을 확인하고 사건 시점의 차트와 시장 반응을 추적하세요.",
+  applicationName: "차트 레이더",
   keywords: [
     "Chart Radar",
     "차트 레이더",
@@ -27,19 +24,16 @@ export const metadata: Metadata = {
     "미국주식 분석",
     "미국주식",
     "ETF",
-    "MSB",
-    "CHoCH",
-    "FVG",
-    "OB",
-    "POC",
-    "리스크 관리"
+    "기업 공시",
+    "사건 알림",
+    "가격 차트"
   ],
   openGraph: {
-    title: "Chart Radar",
-    description: "코인과 글로벌 시장의 차트 구조, 기술지표, 시장 이슈를 빠르게 확인하세요.",
+    title: "차트 레이더",
+    description: "관심 종목의 공식 발표와 정정을 확인하고 사건 시점의 차트와 시장 반응을 추적하세요.",
     type: "website",
     locale: "ko_KR",
-    images: [{ url: appIcon, width: 1024, height: 1024, alt: "Chart Radar app icon" }]
+    images: [{ url: appIcon, width: 1024, height: 1024, alt: "차트 레이더 앱 아이콘" }]
   },
   robots: {
     index: true,
@@ -47,13 +41,13 @@ export const metadata: Metadata = {
   },
   twitter: {
     card: "summary_large_image",
-    title: "Chart Radar",
-    description: "코인과 글로벌 시장의 차트 구조와 시장 이슈를 빠르게 확인하세요.",
+    title: "차트 레이더",
+    description: "관심 종목의 공식 발표와 정정을 확인하고 사건 시점의 차트와 시장 반응을 추적하세요.",
     images: [appIcon]
   },
   appleWebApp: {
     capable: true,
-    title: "Chart Radar",
+    title: "차트 레이더",
     statusBarStyle: "black-translucent"
   },
   formatDetection: {
@@ -75,27 +69,6 @@ export const viewport: Viewport = {
   ]
 };
 
-const initialClientBootScript = `
-try {
-  var root = document.documentElement;
-  var capacitor = window.Capacitor;
-  var isNativeApp = Boolean(
-    (capacitor && typeof capacitor.isNativePlatform === "function" && capacitor.isNativePlatform()) ||
-    window.androidBridge
-  );
-  if (isNativeApp) root.setAttribute("data-native-app", "true");
-  localStorage.removeItem("chart-radar.theme");
-  root.classList.remove("theme-light", "theme-system");
-  root.classList.add("theme-dark");
-  root.style.colorScheme = "dark";
-  document.querySelectorAll('meta[name="theme-color"]').forEach(function(m) {
-    m.setAttribute("content", "#0a0a0d");
-  });
-} catch (e) {
-  document.documentElement.classList.add("theme-dark");
-}
-`;
-
 export default function RootLayout({
   children
 }: Readonly<{
@@ -104,18 +77,7 @@ export default function RootLayout({
   return (
     <html lang="ko" suppressHydrationWarning>
       <body>
-        <script
-          dangerouslySetInnerHTML={{
-            __html: initialClientBootScript
-          }}
-        />
-        <AuthHashRescue />
-        <SystemBarsThemeSync />
-        <div className="app-shell">
-          <div className="app-scroll-root">{children}</div>
-        </div>
-        <RadarAlertMonitor />
-        <PwaInstallPrompt />
+        <AppShell>{children}</AppShell>
       </body>
     </html>
   );

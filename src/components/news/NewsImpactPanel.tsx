@@ -22,6 +22,7 @@ import { formatNewsImpactTime, newsImpactClassificationLabel, newsImpactTone } f
 import { selectMeaningfulNewsImpactEvent } from "@/lib/newsImpactSort";
 import { trackProductEvent } from "@/lib/trackProductEvent";
 import { useSupabaseAuth } from "@/lib/useSupabaseAuth";
+import { fomcCompactFields, fomcConfidenceLabel, fomcStanceTextClass, fomcStanceTone } from "@/lib/fomcPolicyPresentation";
 
 type Asset = "btc" | "eth";
 
@@ -35,7 +36,7 @@ function stageLabel(stage: NonNullable<NewsImpactEvent["reaction"]>["stage"], ev
   const prefix = event.category === "macro" ? "공식값 갱신 뒤" : "수정 발표 뒤";
   const anchor = event.reaction && Math.abs(Date.parse(event.reaction.eventAt) - Date.parse(event.occurredAt)) <= 60_000
     ? "공식 공개 시각 뒤"
-    : "ChartRadar 확인 뒤";
+    : "차트 레이더 확인 뒤";
   if (stage === "detected") return "반응 확인 중";
   if (stage === "provisional_15m") return revised ? `${prefix} 15분 반응` : `${anchor} 15분 반응`;
   return revised ? `${prefix} 60분 반응` : `${anchor} 60분 반응`;
@@ -74,12 +75,12 @@ function nextCheckCopy(event: NewsImpactEvent) {
   }
   const anchor = Math.abs(Date.parse(reaction.eventAt) - Date.parse(event.occurredAt)) <= 60_000
     ? "공식 공개 시각 뒤"
-    : "ChartRadar 확인 뒤";
+    : "차트 레이더 확인 뒤";
   const updatedPrefix = event.category === "macro" ? "공식값 갱신 뒤" : "수정 발표 뒤";
   if (reaction.stage === "detected") return `${formatNewsImpactTime(reaction.nextCheckAt)} 전후 ${event.status === "revised" ? `${updatedPrefix} ` : `${anchor} `}마감된 15분 반응을 확인합니다.`;
   if (reaction.stage === "provisional_15m") return `${formatNewsImpactTime(reaction.nextCheckAt)} 전후 ${event.status === "revised" ? updatedPrefix : anchor} 60분 반응을 확인합니다.`;
   return reaction.evaluatedAt
-    ? `${formatNewsImpactTime(reaction.evaluatedAt)} 기준 ${event.status === "revised" ? updatedPrefix : anchor} 60분 반응 확인을 마쳤습니다. 현재 시장 화면에서 위험과 확인 가격을 다시 보세요.`
+    ? `${formatNewsImpactTime(reaction.evaluatedAt)} 기준 ${event.status === "revised" ? updatedPrefix : anchor} 60분 반응 확인을 마쳤습니다. 현재 시장 화면에서 위험과 다음 판단 기준을 다시 보세요.`
     : "최종 반응 평가 시각을 확인하고 있습니다.";
 }
 
@@ -190,7 +191,7 @@ function LockedReactionPreview({ href, requiresAuth }: { href: string; requiresA
         <LockKeyhole className="mt-0.5 shrink-0 text-ui-brand" size={17} aria-hidden />
         <div>
           <h2 id="locked-news-evidence-title" className="text-sm font-black text-ui-text">Pro는 발표 전후를 같은 기준으로 비교합니다</h2>
-          <p className="mt-1 text-xs leading-5 text-ui-muted">기사 수를 늘리는 기능이 아닙니다. 발표 당시 상태와 15분·60분 뒤 가격·구조·큰 금액 체결을 나란히 보고, 그 판단을 복기에 저장합니다.</p>
+          <p className="mt-1 text-xs leading-5 text-ui-muted">발표 당시 상태와 15분·60분 뒤 가격·구조·큰 금액 체결을 나란히 보고, 그 판단을 복기에 저장합니다. 같은 시간에 일어난 가격 변화를 비교하며, 발표가 원인이라고 단정하지 않습니다.</p>
         </div>
       </div>
       <div className="mt-3 grid grid-cols-3 gap-px overflow-hidden bg-ui-line" aria-label="잠긴 발표 전후 비교 미리보기">
@@ -245,7 +246,7 @@ function formatMetricValue(metric: NewsReactionMetric, value: number | null) {
 function officialRelevanceCopy(event: NewsImpactEvent, market: NewsMarket) {
   if (event.category === "macro") {
     return market === "crypto"
-      ? "금리·물가·고용 발표는 달러와 위험자산 변동성을 키울 수 있어 BTC·ETH의 현재 위험과 확인 가격을 다시 볼 이유가 됩니다."
+      ? "금리·물가·고용 발표는 달러와 위험자산 변동성을 키울 수 있어 BTC·ETH의 현재 위험과 다음 판단 기준을 다시 볼 이유가 됩니다."
       : "금리·물가·고용 발표는 지수선물·달러·채권금리와 섹터 흐름이 동시에 바뀌는 계기가 될 수 있습니다.";
   }
   if (event.category === "regulation") {
@@ -643,11 +644,13 @@ export function NewsImpactPanel({ market, initialAsset = "btc", requestedEventId
     : `/news?market=global${lead ? `&event=${encodeURIComponent(lead.id)}` : ""}`;
   const newsUpgradeHref = `/pro?market=${market === "crypto" ? "crypto" : "stocks"}&source=news&returnTo=${encodeURIComponent(currentNewsPath)}`;
   const reaction = lead?.reaction;
+  const fomcAssessment = lead?.fomcPolicyAssessment;
   const officialSourceCount = payload.sourceHealth.healthy + payload.sourceHealth.degraded;
   const leadIsToday = Boolean(lead && Date.now() - Date.parse(lead.occurredAt) <= 24 * 60 * 60_000);
   return (
     <div className="space-y-3">
       <section className="bg-ui-panel px-3 py-3 sm:px-5">
+        <h1 className="mb-3 text-lg font-bold text-ui-text">공식 발표 뒤, 판단이 달라졌는지 확인하세요</h1>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <nav aria-label="뉴스 시장" className="flex gap-1">
             <a href="/crypto/news?asset=btc" aria-current={market === "crypto" ? "page" : undefined} className={`min-h-9 px-3 py-2 text-xs font-black ${market === "crypto" ? "bg-ui-brand text-white" : "bg-ui-inset text-ui-muted"}`}>코인</a>
@@ -664,10 +667,9 @@ export function NewsImpactPanel({ market, initialAsset = "btc", requestedEventId
         <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-semibold text-ui-muted">
           <span className="inline-flex items-center gap-1"><Database size={12} aria-hidden /> {qualityLabel(payload.quality)}</span>
           <span className="inline-flex items-center gap-1"><Clock3 size={12} aria-hidden /> 생성 {formatNewsImpactTime(payload.generatedAt)}</span>
-          <span>공식 출처 {officialSourceCount}곳 연결</span>
-          <span>최근 24시간 관련 사건 {payload.sourceHealth.accepted24h}건</span>
           {refreshing ? <Loader2 className="animate-spin" size={12} aria-label="갱신 중" /> : null}
         </div>
+        <details className="mt-1 text-[11px] leading-5 text-ui-muted"><summary className="min-h-8 cursor-pointer py-1">출처 수집 상태 확인</summary><p>공식 출처 {officialSourceCount}곳 연결 · 최근 24시간 관련 사건 {payload.sourceHealth.accepted24h}건</p></details>
         {error ? <p role="alert" className="mt-2 flex items-start gap-1.5 bg-ui-watch/10 px-2 py-1.5 text-xs font-semibold leading-5 text-ui-watch"><AlertTriangle className="mt-0.5 shrink-0" size={13} aria-hidden />{error}</p> : null}
         {deepLinkError ? (
           <div role="alert" className="mt-2 bg-ui-risk/10 px-2 py-1.5 text-xs font-semibold leading-5 text-ui-risk">
@@ -698,15 +700,37 @@ export function NewsImpactPanel({ market, initialAsset = "btc", requestedEventId
         <section className="bg-ui-panel px-3 py-4 sm:px-5" aria-labelledby="lead-news-impact-title">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="inline-flex items-center gap-1 text-[10px] font-black uppercase tracking-[0.12em] text-ui-brand"><Newspaper size={12} aria-hidden /> {leadIsToday ? "오늘 확인할 공식 발표" : "최근 확인할 공식 발표"}</p>
-            <StatusPill tone={impactEnabled ? newsImpactTone(reaction?.classification ?? "pending") : "watch"}>{impactEnabled ? newsImpactClassificationLabel(reaction?.classification ?? "pending") : "공식 발표"}</StatusPill>
+            <div className="flex flex-wrap items-center justify-end gap-1">
+              {fomcAssessment ? <StatusPill tone={fomcStanceTone(fomcAssessment)}>FOMC · {fomcAssessment.stanceLabel}</StatusPill> : null}
+              <StatusPill tone={impactEnabled ? newsImpactTone(reaction?.classification ?? "pending") : "watch"}>{impactEnabled ? newsImpactClassificationLabel(reaction?.classification ?? "pending") : "공식 발표"}</StatusPill>
+            </div>
           </div>
           <h2 id="lead-news-impact-title" className="mt-2 line-clamp-2 text-xl font-black leading-7 tracking-tight text-ui-text [word-break:keep-all]">{lead.headline}</h2>
           <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-[11px] font-semibold text-ui-muted">
             <span>{formatNewsImpactTime(lead.occurredAt)}</span><span>{lead.primarySource.name}</span>{revisionLabel(lead) ? <span className="font-black text-ui-watch">{revisionLabel(lead)}</span> : null}<span>{impactEnabled ? (reaction ? stageLabel(reaction.stage, lead) : "반응 확인 중") : "시장 반응 연결 검증 중"}</span>
           </div>
+          {fomcAssessment ? (
+            <div className="mt-3 bg-ui-inset/55 px-3 py-2.5" role="status" aria-live="polite">
+              <dl className="grid grid-cols-3 gap-1">
+                {fomcCompactFields(fomcAssessment).map(([label, value]) => (
+                  <div key={label} className="min-w-0 bg-ui-panel/55 px-2 py-1.5">
+                    <dt className="text-[9px] font-black text-ui-subtle">{label}</dt>
+                    <dd className="truncate text-xs font-black text-ui-text" title={value}>{value}</dd>
+                  </div>
+                ))}
+              </dl>
+              <p className="mt-2 text-xs font-semibold leading-5 text-ui-muted [overflow-wrap:anywhere] [word-break:keep-all]">
+                <strong className={fomcStanceTextClass(fomcAssessment)}>{market === "crypto" ? "코인" : "글로벌 위험자산"} 단기 · {fomcAssessment.riskAssetLabel}</strong>
+                {` · ${fomcAssessment.rationale}`}
+              </p>
+              <p className="mt-1 text-[10px] font-semibold leading-4 text-ui-subtle [word-break:keep-all]">
+                {fomcAssessment.coverageLabel} · 신뢰 {fomcConfidenceLabel(fomcAssessment)} · 정책 문구 해석과 발표 뒤 실제 가격 반응은 별도입니다.
+              </p>
+            </div>
+          ) : null}
           {impactEnabled ? (
             <div className="mt-3 grid gap-px overflow-hidden bg-ui-line sm:grid-cols-2">
-              <div className="bg-ui-inset/70 px-3 py-2.5"><p className="text-[10px] font-black uppercase tracking-[0.08em] text-ui-subtle">무슨 일이 있었나</p><p className="mt-1 text-sm font-semibold leading-5 text-ui-text [word-break:keep-all]">{lead.factSummary}</p></div>
+              <div className="bg-ui-inset/70 px-3 py-2.5"><p className="text-[10px] font-black uppercase tracking-[0.08em] text-ui-subtle">{fomcAssessment ? "정책 결정 사실" : "무슨 일이 있었나"}</p><p className="mt-1 text-sm font-semibold leading-5 text-ui-text [word-break:keep-all]">{lead.factSummary}</p></div>
               <div className="bg-ui-inset/70 px-3 py-2.5"><p className="text-[10px] font-black uppercase tracking-[0.08em] text-ui-subtle">이후 실제 시장 반응</p><p className="mt-1 text-sm font-semibold leading-5 text-ui-text [word-break:keep-all]">{reaction?.reactionSummary ?? (lead.reactionEligibility === "context_only" ? "정확한 시각 전후 자료가 없어 단기 반응을 연결하지 않습니다." : "첫 15분 구간을 확인 중입니다.")}</p></div>
               <div className="bg-ui-inset/70 px-3 py-2.5"><p className="text-[10px] font-black uppercase tracking-[0.08em] text-ui-subtle">현재 판단과 같은가?</p><p className="mt-1 text-sm font-semibold leading-5 text-ui-text [word-break:keep-all]">{impactExplanation(lead)}</p></div>
               <div className="bg-ui-inset/70 px-3 py-2.5"><p className="text-[10px] font-black uppercase tracking-[0.08em] text-ui-subtle">{nextCheckHeading(lead)}</p><p className="mt-1 text-sm font-semibold leading-5 text-ui-text [word-break:keep-all]">{nextCheckCopy(lead)}</p></div>
@@ -719,7 +743,7 @@ export function NewsImpactPanel({ market, initialAsset = "btc", requestedEventId
             </div>
           )}
           <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-            <a href={lead.primarySource.url} target="_blank" rel="noreferrer" onClick={() => void trackProductEvent({ eventName: "news_source_opened", surface: "news", asset: market === "crypto" ? asset : undefined, newsEventId: lead.id, properties: { market, source: lead.primarySource.name } })} className="order-2 inline-flex min-h-9 items-center gap-1 text-xs font-black text-ui-muted underline underline-offset-2 sm:order-1"><ExternalLink size={13} aria-hidden /> 대표 공식 원문</a>
+            <a href={lead.primarySource.url} target="_blank" rel="noreferrer" onClick={() => void trackProductEvent({ eventName: "news_source_opened", surface: "news", asset: market === "crypto" ? asset : undefined, newsEventId: lead.id, properties: { market, source: "official" } })} className="order-2 inline-flex min-h-9 items-center gap-1 text-xs font-black text-ui-muted underline underline-offset-2 sm:order-1"><ExternalLink size={13} aria-hidden /> 대표 공식 원문</a>
             {cta ? <a href={cta.href} onClick={() => void trackProductEvent({ eventName: "news_to_market_opened", surface: "news", asset: market === "crypto" ? asset : undefined, snapshotId: reaction?.evaluatedSnapshotId, newsEventId: lead.id, newsReactionId: reaction?.reactionId, properties: { market, classification: reaction?.classification ?? "pending", source: "news", exactContext: canUseExactContext } })} className="order-1 inline-flex min-h-10 w-full items-center justify-center bg-ui-brand px-3 text-sm font-semibold text-white transition hover:brightness-110 sm:order-2 sm:w-auto">{cta.label}</a> : null}
           </div>
           {market === "crypto" && impactEnabled && reaction && !canUseExactContext ? (

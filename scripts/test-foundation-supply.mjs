@@ -1,0 +1,55 @@
+import assert from "node:assert/strict";
+import { babylonTerms,celestiaTerms,collectFoundationUnlock,foundationDocs } from "./event-foundation-unlocks.mjs";
+import { optimismSupply,collectOptimismSupply } from "./event-optimism-supply.mjs";
+import { eventRadarSourceIds } from "../src/lib/eventRadar.ts";
+import { spotMarket } from "../src/lib/eventSpotHistory.ts";
+
+const now=Date.parse("2026-11-30T01:00:00Z");
+const schedule="Yes, 36 monthly unlocks from May 2026 through Apr 2029";
+const cohort=name=>"| "+name+" | 12,000 | 5% | test | "+schedule+" |";
+const clause="The first unlocking event occurs on 10 May 2026, releasing 1/36th of the locked tokens, followed by 35 additional monthly unlocks of 1/36th each, ending in April 2029.";
+const baby=["| Token Name | BABY |","| Denomination | ubbn (micro BBN) |","| Total Initial Supply | 240,000 BABY |","| Category | Allocation (BABY) | Allocation (%) | Vesting | Unlocking |",...["Early Private Investors","Team","Advisors"].map(cohort),...["Early Private-Round Investors","Team","Advisors"].flatMap(name=>["### "+name+" (5%)",clause])].join("\n");
+assert.equal(babylonTerms(baby).allocation,"36000");
+assert.equal(babylonTerms(baby).firstDate,"2026-05-10");
+for (const change of [baby.replace("Apr 2029","Mar 2029"),baby.replace("1/36th","1/35th"),baby.replace("12,000","12,001"),baby.replace("### Team (5%)","### Other (5%)"),baby+"\n"+cohort("Team")]) assert.throws(()=>babylonTerms(change));
+const tia=["Celestia will have a total supply of 1,000,000,000 TIA at genesis","| R&D & Ecosystem | test | 26.79% |","| R&D & Ecosystem | 25.00% unlocked at launch.<br/>Remaining 75.00% unlocks continuously from year 1 to year 4. |","yearly unlock intervals will occur on October 30th of each year","year 1 will occur on October 30, 2024"].join("\n");
+assert.deepEqual(celestiaTerms(tia),{status:"plan",genesisSupply:"1000000000",shareBps:2679,remainingBps:7500,startDate:"2024-10-30",endDate:"2027-10-30",period:"2027-10"});
+assert.throws(()=>celestiaTerms(tia.replace("25.00%","24.00%")));
+const doc=foundationDocs.baby,hash="2".repeat(40),stamp="2026-06-02T12:29:33Z";
+const commit={sha:hash,html_url:"https://github.com/"+doc.repo+"/commit/"+hash,commit:{committer:{date:stamp}}};
+const json=data=>Response.json(data,{headers:{etag:'"v1"'}});
+const result=await collectFoundationUnlock("baby",{},now,async url=>{
+  if (url.startsWith("https://api.github.com/")) {assert.equal(new URL(url).searchParams.get("path"),doc.path);return json([commit]);}
+  assert.equal(url,"https://raw.githubusercontent.com/"+doc.repo+"/"+hash+"/"+doc.path);
+  return new Response(baby,{headers:{"content-type":"text/plain"}});
+});
+assert.equal(result.items[0].live,false);
+assert.equal(result.items[0].facts.documentUpdatedAt,stamp);
+assert.equal(result.items[0].facts.documentSchedule,true);
+await assert.rejects(collectFoundationUnlock("baby",{},now,async()=>json([{...commit,html_url:"https://github.com/example/test/commit/"+hash}])),/invalid_document_version/);
+const unchanged=await collectFoundationUnlock("baby",{etag:result.etag},now,async(_url,o)=>{assert.equal(o.headers["If-None-Match"],result.etag);return new Response(null,{status:304});});
+assert.deepEqual(unchanged,{items:[],etag:'"v1"'});
+
+const headers=",,,,,,Early Core Contributors,Investors,Cumulative Total";
+const forecast='FY 5 - Forecast,May 2026 - April 2027,,,,,,,"2,500"';
+const csv=[",,,,,,,,Total Initial Supply",'Total OP Allocated,,,,,,,,"4,294,967,296"',"Current OP Token Circulating Supply & Total OP Token Committed",headers,'Circulating Supply at - 25 Nov 2026,,,,,,,,"1,000"','Committed at - 25 Nov 2026,,,,,,,,"2,000"',"Estimated Future OP Token Circulating Supply",headers,'FY 4 - Actual,May 2025 - April 2026,,,,,,,900',forecast,"NOTES",'"multi-line\nfield, with ""quotes"""'].join("\r\n");
+const report=optimismSupply(csv,now);
+assert.equal(report.items[0].facts.amount,"1000");
+assert.equal(report.items[0].facts.committed,"2000");
+assert.equal(report.items[0].facts.asOfDate,"2026-11-25");
+assert.equal(report.items[0].facts.observationOnly,true);
+assert.equal(report.items[1].facts.period,"2027-04");
+assert.equal(report.items[1].facts.amount,"2500");
+assert.equal(optimismSupply(csv.replace(forecast,""),now).items.length,1);
+for(const invalid of [csv.replace("2,000","100"),csv.replace(" - April 2027"," - April 2028"),csv.replace("1,000",""),csv.replace("25 Nov 2026","32 Nov 2026"),csv.replace("Cumulative Total","Unknown")]) assert.throws(()=>optimismSupply(invalid,now));
+await assert.rejects(collectOptimismSupply({},now,async()=>new Response(null,{status:302,headers:{location:"https://example.org/data"}})),/invalid_sheet_redirect/);
+const source="baby_unlocks";
+const config={EVENT_RADAR_MODE:"published",EVENT_RADAR_PUBLIC_SOURCES:source};
+assert.ok(!eventRadarSourceIds(config).includes(source));
+assert.ok(eventRadarSourceIds({...config,EVENT_RADAR_FOUNDATION_SUPPLY_DISPLAY_RIGHTS:"enabled"}).includes(source));
+const release={source,assets:["baby","binance-baby"],facts:{factor:"foundation_unlock",status:"plan"}};
+const allowed=["baby_unlocks","binance_directory","binance_notices"];
+for(const id of release.assets) assert.deepEqual(spotMarket(release,id,allowed),{venue:"binance",asset:"binance-baby",quote:"USDT"});
+assert.equal(spotMarket(release,"baby",["baby_unlocks","binance_notices"]),null);
+assert.equal(spotMarket({...release,assets:["baby"]},"baby",allowed),null);
+console.log("Supply schedule units, immutable docs, CSV clocks, fiscal estimates, publication rights and venue linkage passed.");
