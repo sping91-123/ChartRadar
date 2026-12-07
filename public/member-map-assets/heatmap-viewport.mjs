@@ -3,6 +3,10 @@ const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
 export function mapDisplayExtent(data,mask=0xffff,minimum=1){
  let first=Infinity,last=-Infinity;const count=m=>{let n=0;for(;m;m>>>=1)n+=m&1;return n;};
  for(const c of data?.cells??[]){const shown=data.venue?c[3]>0:count(c[2]&mask)>=minimum;if(shown){first=Math.min(first,c[0]);last=Math.max(last,c[0]);}}
+ // A current model can legitimately have candles before its first measured band.
+ if(!Number.isFinite(first) && data?.kind==='model' && data.times?.length) {
+   return {start:data.times[0],finish:data.times[data.times.length-1]+data.timeStep};
+ }
  if(!Number.isFinite(first))return null;
  const times=data.venue?data.times:(data.coverage??[]).filter(c=>c[1]&mask).map(c=>c[0]);
  for(const t of times??[])last=Math.max(last,t);

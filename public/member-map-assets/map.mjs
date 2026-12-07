@@ -92,6 +92,10 @@ export function createHeatmapView(container,{onBack=()=>{},fetcher=globalThis.fe
   $('[data-map-overlap]').hidden=full; $('[data-sample-range]').hidden=venue!=='hyperliquid';
   $('[data-map-sources]').innerHTML=`<div class="map-source-row"><button type="button" class="map-source ${full?'':'active'}" data-map-venue="all" aria-pressed="${!full}" title="모든 거래소의 노란 띠 함께 보기"><strong>모든 거래소</strong></button></div><div class="map-source-row map-source-row-venues">${venues.map(([key,name])=>{const s=sources.find(row=>row.venue===key),valid=!!(live&(1<<sources.indexOf(s)));return `<button type="button" class="map-source ${venue===key?'active':''} ${s&&!valid?'unavailable':''}" data-map-venue="${key}" aria-pressed="${venue===key}"${s&&!valid?' title="자료 지연/미확인"':''}><strong>${name}</strong></button>`;}).join('')}</div>`;
   $('[data-map-legend]').innerHTML=full?'<span class="map-gradient" aria-hidden="true"></span><span>낮음 → 높음 · '+(native?'표본 포지션 가치':'모델 상대 강도')+'</span>':'<span class="map-yellow-key" aria-hidden="true"></span><span>모든 거래소의 노란 띠 · 겹치는 거래소가 많을수록 밝게</span>';
+  if(full && usable && data?.peak===0){
+   const note=document.createElement('span');note.textContent='이 기간에 관측된 청산띠 없음';
+   $('[data-map-legend]').append(note);
+  }
   if(full&&usable&&Number.isFinite(data?.peak)&&data.peak>0){
    const legend=$('[data-map-legend]'),scale=document.createElement('strong');
    scale.textContent=(native?'표본 가치':'청산맵 강도')+' 0 – '+compactMapValue(data.peak)+(native?' USDC':'');

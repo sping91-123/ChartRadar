@@ -67,7 +67,7 @@ async function pushAsset(asset){
     if(!sourceIsCurrent(source,now))continue;
     try {
       const detail=await heatmap.read("venue",asset,source.venue);
-      if(detail.asOf===source.asOf&&detail.cells.length)bundle[source.venue]=detail;
+      if(detail.asOf===source.asOf&&detail.times.length)bundle[source.venue]=detail;
     } catch { /* Omit a changing or unavailable venue until its next publication. */ }
   }
   // Publish the overview last. Readers switch all venues to a single completed snapshot.
