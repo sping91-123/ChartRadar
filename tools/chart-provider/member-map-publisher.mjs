@@ -19,11 +19,16 @@ const stamps=new Map();
 const supabase=new URL(config.supabase);
 if(supabase.protocol!=="https:" || supabase.hostname!==config.project+".supabase.co") throw Error("Unexpected publish destination");
 const url=new URL("/rest/v1/rpc/chart_radar_map_publish",supabase);
-async function publish(action,payload){
-  const resp=await fetch(url,{method:"POST",headers:{apikey:config.publicKey,"Content-Type":"application/json",
-    "x-chart-radar-publisher":credential},body:JSON.stringify({p_action:action,p_payload:payload}),signal:AbortSignal.timeout(18000)});
+async function request(destination,body,action){
+  const resp=await fetch(destination,{method:"POST",headers:{apikey:config.publicKey,"Content-Type":"application/json",
+    "x-chart-radar-publisher":credential},body:JSON.stringify(body),signal:AbortSignal.timeout(18000)});
   if(!resp.ok){const code=await resp.json().then(e=>String(e.code??"unknown").slice(0,20)).catch(()=>"transport");throw Error("Publisher HTTP "+resp.status+" ("+action+", "+code+")");}
   return resp.json();
+}
+function publish(action,payload){return request(url,{p_action:action,p_payload:payload},action);}
+const itemUrl=new URL("/rest/v1/rpc/chart_radar_map_publish_item",supabase);
+function publishItem(asset,venue,snapshot,data){
+  return request(itemUrl,{p_asset:asset,p_venue:venue,p_snapshot:snapshot,p_data:data},asset+"/"+venue);
 }
 async function membership(inputs){
   const env={};
@@ -65,8 +70,12 @@ async function pushAsset(asset){
       if(detail.asOf===source.asOf&&detail.cells.length)bundle[source.venue]=detail;
     } catch { /* Omit a changing or unavailable venue until its next publication. */ }
   }
-  console.log(new Date().toISOString(),asset,"upload bytes",Buffer.byteLength(JSON.stringify(bundle)));
-  await publish("asset",{asset,bundle});
+  // Publish the overview last. Readers switch all venues to a single completed snapshot.
+  const venues=Object.keys(bundle).filter(key=>key!=="all");
+  for(let i=0;i<venues.length;i+=2){
+    await Promise.all(venues.slice(i,i+2).map(venue=>publishItem(asset,venue,all.generatedAt,bundle[venue])));
+  }
+  await publishItem(asset,"all",all.generatedAt,all);
   if (all.sources.filter(src=>sourceIsCurrent(src,now)).every(src=>bundle[src.venue])) stamps.set(asset,all.generatedAt);
   console.log(new Date().toISOString(),asset,Object.keys(bundle).filter(k=>k!=="all").join(","));
 }
@@ -78,7 +87,7 @@ async function cycle(){
   await publish("grants",grants);
   const active=grants.some(g=>g.allowed) && (previousMapPass===0 || members.some(m=>Date.parse(m.viewed)>Date.now()-20*60000));
   if(active&&Date.now()-previousMapPass>=90000){
-    for(const asset of ["BTC","ETH"])await pushAsset(asset);
+    for(const asset of ["BTC","ETH"]){try{await pushAsset(asset);}catch(error){console.error(new Date().toISOString(),asset,error.message);if(process.argv.includes("--once"))process.exitCode=1;}}
     previousMapPass=Date.now();
   }
 }
