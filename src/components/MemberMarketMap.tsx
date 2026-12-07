@@ -21,10 +21,16 @@ export function MemberMapMenuLink() {
 }
 export function MemberMarketMap() {
   const container=useRef<HTMLDivElement>(null);
+  const [fromChart,setFromChart]=useState(false);
   const [message,setMessage]=useState("청산맵 이용 권한을 확인하고 있어요.");
   useEffect(()=>{
     const el=container.current;
     if(!el)return;
+    const params=new URLSearchParams(window.location.search);
+    const initialAsset=params.get("asset")==="ETH"?"ETH":"BTC";
+    const choice=params.get("venue")??"binance";
+    const initialVenue=["all","binance","bybit","gate","okx","hyperliquid","bitget","mexc"].includes(choice)?choice:"binance";
+    setFromChart(params.get("from")==="chart");
     const controller=new AbortController();
     let generation=0, view:{dispose:()=>void}|undefined;
     async function open(){
@@ -50,12 +56,12 @@ export function MemberMarketMap() {
           return response;
         };
         setMessage("");
-        view=createHeatmapView(el,{fetcher:fetchMap,readOnlySource:true,initialVenue:"binance",initialAsset:"BTC",onBack:()=>history.back()});
+        view=createHeatmapView(el,{fetcher:fetchMap,readOnlySource:true,initialVenue,initialAsset,onBack:()=>history.back()});
       } catch {if(current())setMessage("청산맵을 불러오지 못했어요. 잠시 후 다시 열어 주세요.");}
     }
     void open();window.addEventListener(supabaseAuthRefreshEvent,open);
     return ()=>{++generation;controller.abort();view?.dispose();window.removeEventListener(supabaseAuthRefreshEvent,open);};
   },[]);
-  return <main className="member-map mx-auto max-w-4xl p-4"><Link href="/menu" className="text-sm text-ui-muted">← 메뉴</Link>
+  return <main className="member-map mx-auto max-w-4xl p-4">{fromChart ? <button type="button" className="text-sm text-ui-muted" onClick={()=>history.back()}>← 차트</button> : <Link href="/menu" className="text-sm text-ui-muted">← 메뉴</Link>}
     <h1 className="my-4 text-2xl font-bold">거래소별 청산맵</h1>{message&&<p role="status">{message}</p>}<div ref={container}/></main>;
 }
