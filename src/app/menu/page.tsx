@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { MemberMapMenuLink } from "@/components/MemberMarketMap";
 import { EventWorkspaceFrame } from "@/components/news/EventWorkspaceFrame";
 import { PanelCard, SectionHeader } from "@/components/ui/DesignPrimitives";
 import { APP_VERSION_DISPLAY } from "@/lib/appVersion";
@@ -25,6 +26,7 @@ export default function MenuPage() {
         <PanelCard variant="report" padding="lg">
           <SectionHeader title="메뉴" description="계정, 안내, 정책 페이지로 이동합니다." />
           <div className="mt-4 divide-y divide-ui-line">
+            <MemberMapMenuLink/>
             {menuLinks.map((item) => {
               const className = "block py-3 transition hover:text-ui-text";
               const content = (
