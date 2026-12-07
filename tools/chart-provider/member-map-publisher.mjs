@@ -63,12 +63,19 @@ async function pushAsset(asset){
   if(all.isStale||all.generatedAt>now+30000)return;
   if(stamps.get(asset)===all.generatedAt)return;
   const bundle={all};
-  for(const source of all.sources){
-    if(!sourceIsCurrent(source,now))continue;
+  const ready=all.sources.filter(source=>sourceIsCurrent(source,now));
+  for(const source of ready){
     try {
       const detail=await heatmap.read("venue",asset,source.venue);
       if(detail.asOf===source.asOf&&detail.times.length)bundle[source.venue]=detail;
     } catch { /* Omit a changing or unavailable venue until its next publication. */ }
+  }
+  // The source rewrites venue files and its overview at different moments.
+  // Keep the last complete generation while a newly advertised venue is changing.
+  const missing=ready.filter(source=>!bundle[source.venue]);
+  if(missing.length){
+    console.log(new Date().toISOString(),asset,"waiting for",missing.map(s=>s.venue).join(","));
+    return;
   }
   // Publish the overview last. Readers switch all venues to a single completed snapshot.
   const venues=Object.keys(bundle).filter(key=>key!=="all");
@@ -76,7 +83,7 @@ async function pushAsset(asset){
     await Promise.all(venues.slice(i,i+2).map(venue=>publishItem(asset,venue,all.generatedAt,bundle[venue])));
   }
   await publishItem(asset,"all",all.generatedAt,all);
-  if (all.sources.filter(src=>sourceIsCurrent(src,now)).every(src=>bundle[src.venue])) stamps.set(asset,all.generatedAt);
+  stamps.set(asset,all.generatedAt);
   console.log(new Date().toISOString(),asset,Object.keys(bundle).filter(k=>k!=="all").join(","));
 }
 let previousMapPass=0;
